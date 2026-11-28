@@ -221,6 +221,17 @@ def isrc_of(tags: dict[str, str]) -> str | None:
     return raw if len(raw) == 12 and raw.isalnum() else None
 
 
+def _image_format(data: bytes) -> str | None:
+    """Le démultiplexeur ffmpeg d'une pochette JPEG ou PNG, lu à ses premiers octets ; None pour
+    tout le reste. Une pochette vient du fichier d'un dépôt : imposer son format empêche ffmpeg de
+    la lire comme une liste (ffconcat, HLS), qui lui ferait ouvrir un autre fichier."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg_pipe"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png_pipe"
+    return None
+
+
 def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None:
     """Tout sauf le MP3 passe en MP3 V0 ; un MP3 n'est jamais réencodé. Balises remplacées,
     points de coupe et pochette intégrée (ffmpeg-formats, muxer mp3), ReplayGain posé."""
@@ -233,9 +244,10 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
     tmp = dest.with_name(f".{dest.name}")
     cover = dest.with_name(f".{dest.stem}.jpg")
     inputs, maps = [*LOCAL_ONLY, "-i", str(src)], ["-map", "0:a:0"]
-    if tags.cover is not None:
+    image = None if tags.cover is None else _image_format(tags.cover)
+    if tags.cover is not None and image is not None:
         cover.write_bytes(tags.cover)
-        inputs += [*LOCAL_ONLY, "-i", str(cover)]
+        inputs += [*LOCAL_ONLY, "-f", image, "-i", str(cover)]
         maps += [
             "-map",
             "1:0",

@@ -118,6 +118,18 @@ def test_preparation_writes_a_tagged_mp3_with_its_cover(full: Path, tmp_path: Pa
         shelf.chmod(0o755)
 
 
+def test_a_cover_that_is_not_an_image_is_dropped(full: Path, tmp_path: Path) -> None:
+    # La pochette d'un dépôt vient de l'extérieur : une liste ffconcat qui s'y fait passer ferait
+    # lire à ffmpeg un fichier local, intégré à la copie d'antenne.
+    secret = tmp_path / "secret.jpg"
+    _ffmpeg("-f", "lavfi", "-i", "color=blue:s=8x8", "-frames:v", "1", str(secret))
+    fake = f"ffconcat version 1.0\nfile '{secret}'\n".encode()
+    dest = tmp_path / "125.mp3"
+    prepare(full, dest, "flac", Tags("Artiste", "Titre", "", fake), RSGAIN)
+    assert _pictures(dest) == 0
+    assert probe(dest).codec == "mp3"
+
+
 def _ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
 
