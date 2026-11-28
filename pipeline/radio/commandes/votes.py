@@ -48,7 +48,11 @@ def tirage() -> None:
             typer.echo(f"{_n(e.n)} titres encore en attente de vote : pas de nouvelle sélection")
             return
         except AucunModeleEnServiceError:
-            _fail("Aucun modèle en service : lancer radio gout", 1)
+            # Sur la base neuve, avant le premier dépôt mesuré (docs/conception.md §4) : la passe
+            # continue jusqu'à `antenne`, qui fait tourner les repères.
+            _record(conn, "tirage", True, {"modèle en service": None})
+            typer.echo("Aucun modèle en service : pas de sélection cette semaine")
+            return
         except AucuneNoteError:
             # Au démarrage, ou une semaine sans dépôt : rien à faire écouter, pas une panne.
             _record(conn, "tirage", True, {"dépôts notés": 0})

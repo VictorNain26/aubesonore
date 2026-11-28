@@ -28,7 +28,7 @@ from sklearn.preprocessing import StandardScaler
 
 from radio.empreintes.effnet import MODEL_TAG
 from radio.empreintes.table import TableEmpreintes, charger_empreintes
-from radio.gout.exemples import Dataset, build_labels, weights
+from radio.gout.exemples import Dataset, ExemplesManquantsError, build_labels, weights
 from radio.socle.config import GoutConfig
 
 Floats = npt.NDArray[np.float64]
@@ -106,35 +106,37 @@ class Attente:
     sous_plancher: int
 
 
-def ecrire_notes(
-    conn: sqlite3.Connection,
-    modele_id: int,
-    model: Pipeline,
-    table: TableEmpreintes,
-    keep: Mapping[str, int],
-    floor: Mapping[str, float],
-) -> None:
-    """Note les dépôts en attente (fichier encore là : ni publiés ni effacés) et retient, famille
-    par famille, les `keep[famille]` mieux notés : découvertes et nouveautés ne se disputent pas la
-    même coupure. Un titre noté sous `floor[famille]` n'est jamais retenu, même quota restant : il
-    ne réserve pas son artiste, et le premier de chaque artiste ainsi écarté alors que le quota
-    restait est marqué `sous_plancher`, pour le rapport. Un artiste n'entre qu'un titre à la fois,
-    toutes familles confondues : son mieux noté (Release Radar,
-    docs/recherches/2026-10-02-programmation.md §1)."""
-    pending = {
+def _pending(conn: sqlite3.Connection) -> dict[int, tuple[str, int]]:
+    """Les dépôts en attente (fichier encore là : ni publiés ni effacés), avec leur famille et
+    leur artiste."""
+    return {
         int(t): (str(famille), int(artist))
         for t, famille, artist in conn.execute(
             "SELECT titre_id, famille, artiste_id FROM titres "
             "WHERE provenance = 'depot' AND file IS NOT NULL"
         )
     }
-    rows = np.array(
-        [i for i, t in enumerate(table.track_ids.tolist()) if t in pending], dtype=np.int64
-    )
-    scores = predict(model, table, rows)
-    info = [pending[int(table.track_ids[i])] for i in rows]
-    accepted = np.zeros(len(rows), dtype=bool)
-    sous_plancher = np.zeros(len(rows), dtype=bool)
+
+
+def ecrire_notes(
+    conn: sqlite3.Connection,
+    modele_id: int,
+    notes: Mapping[int, float],
+    keep: Mapping[str, int],
+    floor: Mapping[str, float],
+) -> None:
+    """Écrit les notes des dépôts en attente et retient, famille par famille, les `keep[famille]`
+    mieux notés : découvertes et nouveautés ne se disputent pas la même coupure. Un titre noté sous
+    `floor[famille]` n'est jamais retenu, même quota restant : il ne réserve pas son artiste, et le
+    premier de chaque artiste ainsi écarté alors que le quota restait est marqué `sous_plancher`,
+    pour le rapport. Un artiste n'entre qu'un titre à la fois, toutes familles confondues : son
+    mieux noté (Release Radar, docs/recherches/2026-10-02-programmation.md §1)."""
+    pending = _pending(conn)
+    tids = [t for t in sorted(pending) if t in notes]
+    scores = np.array([notes[t] for t in tids], dtype=np.float64)
+    info = [pending[t] for t in tids]
+    accepted = np.zeros(len(tids), dtype=bool)
+    sous_plancher = np.zeros(len(tids), dtype=bool)
     left = dict(keep)
     taken: set[int] = set()
     below: set[int] = set()
@@ -159,8 +161,8 @@ def ecrire_notes(
         conn.executemany(
             "INSERT INTO notes VALUES (?, ?, ?, ?, ?)",
             [
-                (int(table.track_ids[i]), modele_id, float(s), int(a), int(f))
-                for i, s, a, f in zip(rows, scores, accepted, sous_plancher, strict=True)
+                (t, modele_id, float(s), int(a), int(f))
+                for t, s, a, f in zip(tids, scores, accepted, sous_plancher, strict=True)
             ],
         )
 
@@ -267,12 +269,38 @@ def entrainer(conn: sqlite3.Connection, models_dir: Path, cfg: GoutConfig, now: 
     )
 
 
+# Plis de la note hors échantillon des dépôts en attente.
+PLIS = 5
+
+
 def renoter(conn: sqlite3.Connection, models_dir: Path, cfg: GoutConfig) -> int | None:
-    """Note les dépôts en attente avec le modèle en service ; renvoie son numéro, None s'il n'y
-    en a pas."""
+    """Note les dépôts en attente, puis retient (`ecrire_notes`) ; renvoie le numéro du modèle en
+    service, None s'il n'y en a pas.
+
+    Un dépôt en attente est aussi un exemple du fond (radio/gout/exemples.py) : noté par le modèle
+    qui l'a appris comme à rejeter, sa note baisserait. Chaque dépôt est donc noté hors
+    échantillon, en `PLIS` plis sur `titre_id` : la même recette d'entraînement, sans les dépôts
+    de son pli. Un pli qui n'a plus de négatif sans eux (au démarrage) est noté par le modèle en
+    service. Le modèle en service reste celui que l'examen juge et que `notes.modele_id` nomme."""
     current = en_service(conn, models_dir)
     if current is None:
         return None
-    modele_id, model = current
-    ecrire_notes(conn, modele_id, model, charger_empreintes(conn), cfg.retenus, cfg.planchers)
+    modele_id, served = current
+    table = charger_empreintes(conn)
+    index = {int(t): i for i, t in enumerate(table.track_ids.tolist())}
+    pending = [t for t in sorted(_pending(conn)) if t in index]
+    notes: dict[int, float] = {}
+    for k in range(PLIS):
+        fold = [t for t in pending if t % PLIS == k]
+        if not fold:
+            continue
+        model = served
+        try:
+            labels = build_labels(conn, table, cfg.fenetre_examen, exclure=frozenset(fold))
+            model = fit(table, labels.train, cfg)
+        except ExemplesManquantsError:
+            pass
+        rows = np.array([index[t] for t in fold], dtype=np.int64)
+        notes.update(zip(fold, (float(s) for s in predict(model, table, rows)), strict=True))
+    ecrire_notes(conn, modele_id, notes, cfg.retenus, cfg.planchers)
     return modele_id

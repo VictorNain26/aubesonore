@@ -57,7 +57,14 @@ class Labels:
     n_votes: int
 
 
-def build_labels(conn: sqlite3.Connection, table: TableEmpreintes, fenetre_examen: int) -> Labels:
+def build_labels(
+    conn: sqlite3.Connection,
+    table: TableEmpreintes,
+    fenetre_examen: int,
+    exclure: frozenset[int] = frozenset(),
+) -> Labels:
+    """`exclure` : des dépôts laissés hors du fond, pour noter ceux-là avec un modèle qui ne les a
+    pas appris (radio/gout/modele.py, `renoter`)."""
     index = {int(t): i for i, t in enumerate(table.track_ids)}
     votes = conn.execute(
         """
@@ -94,6 +101,8 @@ def build_labels(conn: sqlite3.Connection, table: TableEmpreintes, fenetre_exame
             if keys[tid] in exam_keys:
                 continue  # autre version d'un titre d'examen : elle le révélerait au modèle
             label, weight, cat = 1, poids_ecoute(plays.get(tid, 0)), LIBRARY
+        elif tid in exclure:
+            continue
         else:
             label, weight, cat = 0, 1.0, FOND
         rows.append(i)

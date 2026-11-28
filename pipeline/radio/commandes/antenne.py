@@ -36,6 +36,7 @@ def antenne() -> None:
                 settings.rsgain_bin,
                 np.random.default_rng(),
                 datetime.now(UTC),
+                gout=editorial.gout,
             )
         except AzuracastUnavailable as e:
             _fail(f"AzuraCast indisponible ({e}) : le travail fait est gardé", 1)

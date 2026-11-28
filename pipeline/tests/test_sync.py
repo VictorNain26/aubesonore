@@ -68,6 +68,19 @@ def test_a_changed_track_loses_its_fingerprint_its_plays_follow(tmp_path: Path) 
     assert conn.execute("SELECT plays FROM titres WHERE plex_key = '2'").fetchone()[0] == 9
 
 
+def test_two_spellings_of_one_artist_change_nothing(tmp_path: Path) -> None:
+    # « Beyoncé » sur un album, « Beyonce » sur l'autre : un même artiste, enregistré sous la
+    # première écriture. La seconde ne doit pas faire remesurer ses titres à chaque passe.
+    conn = connect(tmp_path / "db")
+    tracks = [t("1", artist="Beyoncé"), t("2", artist="Beyonce"), t("3", artist="BEYONCE")]
+    synchroniser_bibliotheque(conn, tracks, "d1")
+    _measure(conn, ("1", "2", "3"))
+    conn.commit()
+    rep = synchroniser_bibliotheque(conn, tracks, "d2")
+    assert rep.n_changed == 0
+    assert conn.execute("SELECT COUNT(*) FROM empreintes").fetchone()[0] == 3
+
+
 def test_a_removed_track_takes_its_fingerprint_and_lone_artist_with_it(tmp_path: Path) -> None:
     conn = connect(tmp_path / "db")
     synchroniser_bibliotheque(conn, [t("1"), t("2", artist="Gone")], "d1")

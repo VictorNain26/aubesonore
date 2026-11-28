@@ -18,12 +18,19 @@ def depots() -> None:
             conn,
             "depots",
             True,
-            {"vus": rep.n_seen, "accueillis": rep.n_added, "refusés": rep.refused.total()},
+            {
+                "vus": rep.n_seen,
+                "accueillis": rep.n_added,
+                "refusés": rep.refused.total(),
+                "en cours de copie": rep.n_waiting,
+            },
         )
     refused = ", ".join(f"{reason} {_n(n)}" for reason, n in rep.refused.most_common())
     _echo(
         [
             f"Dépôts : {_n(rep.n_seen)} nouveaux → {_n(rep.n_added)} accueillis, "
-            f"{_n(rep.refused.total())} refusés" + (f" ({refused})" if refused else "")
+            f"{_n(rep.refused.total())} refusés"
+            + (f" ({refused})" if refused else "")
+            + f" ; {_n(rep.n_waiting)} en cours de copie, jugés à la passe suivante"
         ]
     )

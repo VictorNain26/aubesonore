@@ -12,10 +12,10 @@ import stamina
 
 import radio.antenne.publication as sync_mod
 from radio.antenne.publication import tenir_antenne
-from radio.socle.config import AntenneConfig, Creneau, GrilleConfig
+from radio.socle.config import AntenneConfig, Creneau, GoutConfig, GrilleConfig
 from radio.socle.media import Probe, Tags, ToolError
 from radio.sources.azuracast import AzuracastClient, AzuracastError, AzuracastUnavailable, Media
-from tests.model_factory import NOW, add_vote, make_model_db, serve_scores
+from tests.model_factory import NOW, add_vote, as_news, make_model_db, serve_scores
 
 ROOT = PurePosixPath("/media/plex/Musique")
 LATER = datetime(2026, 12, 1, tzinfo=UTC)
@@ -131,7 +131,14 @@ def _grille(fond: int = 0, reperes: int = 0) -> GrilleConfig:
     )
 
 
-def _run(conn: Any, station: FakeStation, fond: int = 0, reperes: int = 0, **cfg: Any) -> Any:
+def _run(
+    conn: Any,
+    station: FakeStation,
+    fond: int = 0,
+    reperes: int = 0,
+    gout: GoutConfig | None = None,
+    **cfg: Any,
+) -> Any:
     return tenir_antenne(
         conn,
         station,
@@ -141,6 +148,7 @@ def _run(conn: Any, station: FakeStation, fond: int = 0, reperes: int = 0, **cfg
         Path("/r"),
         np.random.default_rng(0),
         LATER,
+        gout=gout or GoutConfig(),
     )
 
 
@@ -249,29 +257,80 @@ def test_a_retained_depot_waits_while_its_artist_is_on_air(
     assert files[200000].exists() and not files[200100].exists()  # il attend, son audio aussi
 
 
-def test_a_non_retained_depot_is_deleted_once_no_ballot_waits_for_it(
+FLOOR = GoutConfig(plancher_nouveautes=0.5)
+
+
+def _added(conn: Any, ids: list[int], weeks_ago: float) -> None:
+    conn.executemany(
+        "UPDATE titres SET added_at = ? WHERE titre_id = ?",
+        [((LATER - timedelta(weeks=weeks_ago)).isoformat(), t) for t in ids],
+    )
+    conn.commit()
+
+
+def test_a_non_retained_depot_under_its_floor_is_deleted_once_no_ballot_waits_for_it(
     tmp_path: Path, no_tools: Tagged
 ) -> None:
+    # Le plancher l'a jugé : il ne passera pas. Mais tant qu'un bulletin l'attend, ou qu'il est
+    # dans la dernière sélection, que /semaine fait réécouter, son audio reste.
     conn = make_model_db(tmp_path)
     serve_scores(conn)
     _settle(conn)
-    files = _pending(conn, tmp_path / "depots", [300000, 300100])
+    files = _pending(conn, tmp_path / "depots", [300600, 300700])
+    as_news(conn, 300600, 300799)  # notés 0,4375 : sous le plancher de 0,5
+    _added(conn, [300600, 300700], 1)
     conn.execute("INSERT INTO tirages VALUES (1, ?, 1)", (NOW,))
-    conn.execute("INSERT INTO bulletins VALUES (300000, 1, 'examen', 0, 0)")
+    conn.execute("INSERT INTO bulletins VALUES (300600, 1, 'examen', 0, 0)")
     conn.commit()
 
-    rep = _run(conn, FakeStation())
+    rep = _run(conn, FakeStation(), gout=FLOOR)
 
-    # 300100 n'est pas retenu et n'attend aucun vote : effacé. 300000 attend encore son vote.
     assert (rep.n_published, rep.n_dropped) == (0, 1)
-    assert files[300000].exists() and not files[300100].exists()
-    assert (files[300100].parent / "fiche.json").exists()
-    file_of = dict(conn.execute("SELECT titre_id, file FROM titres WHERE titre_id >= 300000"))
-    assert file_of[300100] is None and file_of[300000] == str(files[300000])
+    assert files[300600].exists() and not files[300700].exists()
+    assert (files[300700].parent / "fiche.json").exists()
+    file_of = dict(conn.execute("SELECT titre_id, file FROM titres WHERE titre_id >= 300600"))
+    assert file_of[300700] is None and file_of[300600] == str(files[300600])
 
-    add_vote(conn, 300000, "examen", "oui")
+    add_vote(conn, 300600, "examen", "oui")
+    assert _run(conn, FakeStation(), gout=FLOOR).n_dropped == 0  # encore dans la dernière sélection
+    conn.execute("INSERT INTO tirages VALUES (2, ?, 1)", (NOW,))
+    conn.commit()
+    rep = _run(conn, FakeStation(), gout=FLOOR)
+    assert rep.n_dropped == 1 and not files[300600].exists()
+
+
+def test_a_depot_held_back_by_its_artist_keeps_waiting(tmp_path: Path, no_tools: Tagged) -> None:
+    # Un EP de trois titres : la règle d'un titre par artiste n'en retient qu'un. Les deux autres
+    # n'ont pas été jugés : ils attendent, audio compris, d'être notés de nouveau.
+    conn = make_model_db(tmp_path)
+    serve_scores(conn)
+    _settle(conn)
+    ep = [200600, 200601, 200602]
+    files = _pending(conn, tmp_path / "depots", ep)
+    _added(conn, ep, 1)
+    conn.execute("UPDATE notes SET retenu = 0 WHERE titre_id IN (200601, 200602)")
+    conn.commit()
+
+    rep = _run(conn, FakeStation(), gout=FLOOR)
+
+    assert (rep.n_published, rep.n_dropped) == (1, 0)
+    assert not files[200600].exists() and files[200601].exists() and files[200602].exists()
+
+
+def test_a_depot_waiting_too_long_is_deleted(tmp_path: Path, no_tools: Tagged) -> None:
+    conn = make_model_db(tmp_path)
+    serve_scores(conn)
+    _settle(conn)
+    files = _pending(conn, tmp_path / "depots", [300600, 300700])
+    conn.execute("UPDATE notes SET retenu = 0 WHERE titre_id IN (300600, 300700)")
+    conn.commit()
+    _added(conn, [300600], GoutConfig().attente_max_semaines + 1)
+    _added(conn, [300700], 1)
+
     rep = _run(conn, FakeStation())
-    assert rep.n_dropped == 1 and not files[300000].exists()
+
+    assert rep.n_dropped == 1
+    assert not files[300600].exists() and files[300700].exists()
 
 
 def test_reconcile_forgets_missing_and_counts_unknown(tmp_path: Path, no_tools: Tagged) -> None:

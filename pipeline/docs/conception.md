@@ -173,7 +173,12 @@ depots/<id>/fiche.json   facultative : artiste, titre, album, isrc, credits, fam
 - **La famille** : `decouvertes` par défaut, `nouveautes` si la fiche le dit.
 - **Pas de doublon** : un titre de même ISRC, ou de même clé de dédoublonnage (`socle/noms.py`),
   déjà connu, bibliothèque comprise, est refusé.
-- **Pas d'IA déclarée** : une fiche qui déclare le titre généré par IA est refusée.
+- **Pas d'IA déclarée** : une fiche qui déclare le titre généré par IA est refusée, comme une
+  déclaration qui n'est pas un booléen (`"true"` en texte : ambiguë, on ne la devine pas).
+- **Pas de copie en cours** : un dossier dont un fichier a bougé depuis moins de 10 min
+  (`ATTENTE_COPIE_S`) n'est pas jugé ; il le sera à la passe suivante. Un gros FLAC encore en
+  cours de copie paraîtrait illisible ou trop court, et serait refusé pour de bon. Le rapport le
+  compte « en cours de copie ».
 
 Un dépôt refusé part dans `depots/refuses/<id>/`, avec sa raison dans `raison.txt` ; il n'entre
 jamais en base. Un dépôt accepté devient un titre de provenance `depot`, noté par `gout`, puis
@@ -192,7 +197,13 @@ il juge ce qui arrive, avant le modèle. `radio rapport` et la page `/suivi` don
   (0,1), ce que la radio reçoit sans qu'on l'ait jugé, contre quoi la bibliothèque se détache.
   Ils remplacent les négatifs faibles tirés de Deezer jusqu'au 2026-11-28, qui ne pesaient que
   0,018 d'AUC (`recherches/2026-11-27-gout-references.md`). Avant le premier dépôt mesuré, il n'y a
-  pas de négatif : `gout` le dit, sans échouer, et aucun modèle n'est encore en service.
+  pas de négatif : `gout` le dit, sans échouer, et aucun modèle n'est encore en service ; `tirage`
+  aussi, et la passe va jusqu'à `antenne`, qui fait tourner les repères.
+- **Note hors échantillon.** Un dépôt en attente est aussi un exemple du fond : noté par le modèle
+  qui l'a appris comme à rejeter, sa note baisserait. `renoter` le note donc en 5 plis sur
+  `titre_id` : la même recette d'entraînement, sans les dépôts de son pli. Un pli qui n'a plus de
+  négatif sans eux (au démarrage) est noté par le modèle en service, qui reste celui que l'examen
+  juge et que `notes.modele_id` nomme.
 - **Empreinte.** Les 30 s centrales du fichier lui-même, celui de Plex ou du dépôt
   (`MODEL_TAG` `…/fichier-30s`) : le coût et la nature des extraits sur lesquels le modèle a été
   réglé. Les empreintes d'extraits Deezer sont parties avec la base d'avant (migration 019).
@@ -322,7 +333,11 @@ score choisit seulement qui est promu. La passe hebdomadaire applique ces règle
 - **Entrées.** Tout dépôt retenu, jamais voté « non », dont l'artiste n'a pas déjà un titre à
   l'antenne, est préparé (§6) et publié dans la catégorie de sa famille, `nouveautes` ou
   `decouvertes`. Son audio est alors effacé (`titres.file` vide) : sorti ensuite, il n'est jamais
-  republié. Un dépôt noté et non retenu est effacé dès qu'il n'attend plus de vote. Un repère,
+  republié. Un dépôt non retenu n'est effacé que s'il a été jugé : noté sous le plancher de sa
+  famille, ou en attente depuis plus de `attente_max_semaines` (6, `editorial.toml`). Un dépôt
+  gardé seulement par le quota de sa famille ou par un autre titre de son artiste (le reste d'un
+  EP) attend, et se renote chaque semaine. Jamais tant qu'un bulletin l'attend, ni tant qu'il est
+  dans la dernière sélection, que `/semaine` fait réécouter jusqu'au tirage suivant. Un repère,
   titre de la bibliothèque, entre en catégorie `reperes`. La catégorie suit ensuite le cycle de
   vie.
 - **Votes « non ».** Un titre voté « non » sort à la passe suivante, quelle que soit sa catégorie.
@@ -626,6 +641,17 @@ nice .venv/bin/radio empreintes   # environ 3 s par titre : des heures pour la b
 ```
 
 La passe hebdomadaire prend ensuite le relais.
+
+**Passer au nouveau circuit (une fois, 2026-11-28)**, sur le serveur, dans cet ordre :
+
+1. `.venv/bin/radio sauvegarde` : l'ancienne base, indexée par Deezer, reste dans les
+   sauvegardes.
+2. Victor vide les dossiers `antenne/` et `repos/` dans le gestionnaire de médias d'AzuraCast :
+   les fichiers qui y sont venaient de l'ancien circuit, et le pipeline ne supprime jamais un
+   fichier qu'il ne connaît pas (§2).
+3. Le déploiement applique la migration 019 (base neuve) au premier démarrage d'une commande.
+4. `.venv/bin/radio bibliotheque`, puis `nice .venv/bin/radio empreintes` (des heures pour la
+   bibliothèque) ; la passe suivante tire les premiers repères.
 
 **Déposer un titre à la main** (en attendant la page « Proposer un titre » du site) : un dossier
 par titre dans `RADIO_DEPOTS_DIR` sur le serveur, avec le fichier et, au besoin, sa `fiche.json`

@@ -8,7 +8,7 @@ fichier changent perd son empreinte : elle sera recalculée sur le nouveau fichi
 import sqlite3
 from dataclasses import dataclass
 
-from radio.socle.artistes import artiste
+from radio.socle.artistes import artiste, cle_artiste
 from radio.socle.noms import dedupe_key
 from radio.sources.plex import PlexTrack
 
@@ -34,7 +34,7 @@ def synchroniser_bibliotheque(
         str(r[0]): (str(r[1]), str(r[2]), r[3], r[4])
         for r in conn.execute(
             """
-            SELECT t.plex_key, a.name, t.title, t.duration_s, t.file
+            SELECT t.plex_key, a.name_key, t.title, t.duration_s, t.file
             FROM titres t JOIN artistes a USING (artiste_id)
             WHERE t.provenance = 'bibliotheque'
             """
@@ -43,8 +43,9 @@ def synchroniser_bibliotheque(
     incoming = {t.key: t for t in tracks}
 
     def shape(t: PlexTrack) -> tuple[str, str, float | None, str | None]:
+        # L'artiste par sa clé : une autre écriture du même nom ne change pas le titre.
         return (
-            t.artist.strip(),
+            cle_artiste(t.artist),
             t.title,
             None if t.duration_ms is None else t.duration_ms / 1000,
             t.file,

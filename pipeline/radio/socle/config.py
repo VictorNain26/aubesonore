@@ -85,6 +85,7 @@ class GoutConfig(BaseModel):
     retenus_nouveautes: int = Field(default=80, ge=1)
     plancher_nouveautes: float = Field(default=0.0, ge=0, le=1)
     fenetre_examen: int = Field(default=60, ge=10, le=1000)
+    attente_max_semaines: int = Field(default=6, ge=1)
 
     @property
     def retenus(self) -> dict[str, int]:

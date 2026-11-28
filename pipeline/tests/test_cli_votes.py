@@ -125,17 +125,19 @@ def test_votes_select_without_any_scored_depot_is_not_a_failure(full: Path) -> N
     assert "Aucun dépôt noté : pas de sélection cette semaine" in res.output
 
 
-def test_votes_select_without_model_fails(full: Path) -> None:
+def test_votes_select_without_model_is_not_a_failure(full: Path) -> None:
+    # Sur la base neuve, avant le premier dépôt mesuré, il n'y a pas de modèle : la passe doit
+    # quand même atteindre `antenne`, qui fait tourner les repères.
     make_model_db(full / "data").close()
     res = runner.invoke(commandes.app, ["tirage"])
-    assert res.exit_code == 1
-    assert "Aucun modèle en service" in res.output
+    assert res.exit_code == 0, res.output
+    assert "Aucun modèle en service : pas de sélection cette semaine" in res.output
     row = (
         sqlite3.connect(full / "data" / "radio.db")
         .execute("SELECT ok, counts FROM rapports WHERE stage = 'tirage'")
         .fetchone()
     )
-    assert row == (0, '{"erreur": "Aucun modèle en service : lancer radio gout"}')
+    assert row == (1, '{"modèle en service": null}')
 
 
 def test_votes_serve_requires_access_settings(

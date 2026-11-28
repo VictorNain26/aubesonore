@@ -18,6 +18,10 @@ retenus_nouveautes = 80
 plancher_nouveautes = 0.6
 # Nombre de derniers votes d'examen qui jugent le modèle.
 fenetre_examen = 60
+# Un dépôt ni retenu ni sous le plancher (gardé par le quota de sa famille, ou par un autre titre
+# de son artiste) attend et se renote chaque semaine ; au-delà de ce délai depuis son accueil,
+# son audio est effacé (le séjour d'un titre à l'antenne, [antenne] sejour_semaines).
+attente_max_semaines = 6
 
 [depots]
 # Contrôle d'un dépôt avant son accueil (radio/depots/accueil.py). Débit moyen minimal d'un MP3

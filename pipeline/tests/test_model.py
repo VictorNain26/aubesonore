@@ -206,6 +206,46 @@ def test_the_first_model_needs_a_depot_to_stand_against(tmp_path: Path) -> None:
     assert renoter(conn, tmp_path / "models", GoutConfig()) is None
 
 
+def _in_sample(conn: Any, tmp_path: Path, tid: int) -> float:
+    from radio.empreintes.table import charger_empreintes
+    from radio.gout.modele import en_service, predict
+
+    current = en_service(conn, tmp_path / "models")
+    assert current is not None
+    table = charger_empreintes(conn)
+    row = np.array([list(table.track_ids).index(tid)], dtype=np.int64)
+    return float(predict(current[1], table, row)[0])
+
+
+def test_a_pending_depot_is_not_scored_by_a_model_that_learned_it_as_a_negative(
+    tmp_path: Path,
+) -> None:
+    # Les dépôts sans vote sont le fond du modèle : noté par ce même modèle, un dépôt le serait sur
+    # des données qui l'ont appris comme à rejeter, et sa note baisserait. Il est noté par un
+    # modèle qui ne l'a pas vu (validation croisée en 5 plis sur titre_id).
+    conn = make_model_db(tmp_path, n_artists=3, per_artist=2)
+    cfg = GoutConfig()
+    assert entrainer(conn, tmp_path / "models", cfg, NOW).promoted
+    renoter(conn, tmp_path / "models", cfg)
+    notes = dict(conn.execute("SELECT titre_id, score FROM notes").fetchall())
+    for tid in (200000, 200100, 200200):  # dépôts aimés en attente
+        assert notes[tid] > _in_sample(conn, tmp_path, tid)
+
+
+def test_a_fold_without_other_negatives_is_scored_by_the_model_in_service(
+    tmp_path: Path,
+) -> None:
+    # Un seul dépôt : sans lui, le pli n'a plus de négatif ; le modèle en service le note.
+    conn = make_model_db(tmp_path, n_artists=1, per_artist=1)
+    conn.execute("DELETE FROM titres WHERE provenance = 'depot' AND titre_id != 200000")
+    conn.commit()
+    cfg = GoutConfig()
+    assert entrainer(conn, tmp_path / "models", cfg, NOW).promoted
+    renoter(conn, tmp_path / "models", cfg)
+    (score,) = conn.execute("SELECT score FROM notes WHERE titre_id = 200000").fetchone()
+    assert score == pytest.approx(_in_sample(conn, tmp_path, 200000))
+
+
 EXAM_YES, EXAM_NO = (200100, 200200, 200300), (300100, 300200, 300300)
 
 

@@ -214,6 +214,20 @@ def test_a_depot_isrc_is_unique(tmp_path: Path) -> None:
         conn.execute(insert, ("a|t2", "d2"))
 
 
+def test_a_removed_title_id_is_never_given_again(tmp_path: Path) -> None:
+    # `votes`, `antenne` et `reperes_sortis` gardent l'identifiant d'un titre sans clé étrangère :
+    # un titre retiré de Plex ne doit pas léguer le sien à un dépôt.
+    conn = connect(tmp_path / "radio.db")
+    conn.execute("INSERT INTO artistes VALUES (1, 'A', 'a')")
+    insert = (
+        "INSERT INTO titres (artiste_id, title, dedupe_key, provenance, depot, famille, "
+        "added_at) VALUES (1, 'T', ?, 'depot', ?, 'decouvertes', 'd')"
+    )
+    first = conn.execute(insert, ("a|t1", "d1")).lastrowid
+    conn.execute("DELETE FROM titres WHERE titre_id = ?", (first,))
+    assert conn.execute(insert, ("a|t2", "d2")).lastrowid != first
+
+
 def test_editorial_loads_and_validates(tmp_path: Path) -> None:
     p = tmp_path / "editorial.toml"
     p.write_text("[depots]\ntaille_max_mo = 300\n")

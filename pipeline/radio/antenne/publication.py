@@ -23,7 +23,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from radio.bibliotheque.poids import poids_ecoute
-from radio.socle.config import AntenneConfig, GrilleConfig
+from radio.socle.config import AntenneConfig, GoutConfig, GrilleConfig
 from radio.socle.media import Tags, ToolError, cover_of, isrc_of, prepare, probe, read_tags
 from radio.sources.azuracast import AzuracastError, Media
 
@@ -204,22 +204,35 @@ def publier_retenus(
                 rep.n_published += 1
 
 
-def effacer_non_retenus(conn: sqlite3.Connection, rep: RapportAntenne) -> None:
-    """Un dépôt noté et non retenu n'a pas sa place à l'antenne : son audio est effacé dès qu'il
-    n'attend plus de vote (la page de vote le fait écouter jusque-là)."""
+def effacer_non_retenus(
+    conn: sqlite3.Connection, gout: GoutConfig, now: datetime, rep: RapportAntenne
+) -> None:
+    """Efface l'audio d'un dépôt non retenu qui a été jugé : noté sous le plancher de sa famille,
+    ou en attente depuis plus de `attente_max_semaines`. Un dépôt retenu nulle part pour une
+    autre raison (le quota de sa famille, un autre titre de son artiste) attend : il sera noté de
+    nouveau à la passe suivante. Jamais tant qu'un bulletin l'attend, ni tant qu'il est dans la
+    dernière sélection, que /semaine fait réécouter jusqu'au tirage suivant."""
+    floors = gout.planchers
     rows = conn.execute(
         """
-        SELECT t.titre_id, t.file FROM titres t JOIN notes s USING (titre_id)
+        SELECT t.titre_id, t.file, t.famille, s.score, t.added_at
+        FROM titres t JOIN notes s USING (titre_id)
         WHERE t.provenance = 'depot' AND t.file IS NOT NULL AND s.retenu = 0
           AND t.titre_id NOT IN (
               SELECT b.titre_id FROM bulletins b LEFT JOIN votes v USING (titre_id)
               WHERE v.titre_id IS NULL
           )
+          AND t.titre_id NOT IN (
+              SELECT titre_id FROM bulletins
+              WHERE tirage_id = (SELECT MAX(tirage_id) FROM tirages)
+          )
         """
     ).fetchall()
-    for tid, file in rows:
-        _forget_file(conn, int(tid), str(file))
-        rep.n_dropped += 1
+    too_old = _weeks_ago(now, gout.attente_max_semaines)
+    for tid, file, famille, score, added_at in rows:
+        if float(score) < floors[str(famille)] or str(added_at) <= too_old:
+            _forget_file(conn, int(tid), str(file))
+            rep.n_dropped += 1
 
 
 def _under(root: PurePosixPath, file: str) -> bool:
@@ -504,13 +517,15 @@ def tenir_antenne(
     rsgain: Path,
     rng: np.random.Generator,
     now: datetime,
+    *,
+    gout: GoutConfig,
 ) -> RapportAntenne:
     rep = RapportAntenne()
     stamp = now.isoformat()
     realigner(conn, station.files(), rep)
     retirer_refuses(conn, station, rep)
     publier_retenus(conn, station, rsgain, stamp, rep)
-    effacer_non_retenus(conn, rep)
+    effacer_non_retenus(conn, gout, now, rep)
     busy = station.busy_song_ids()
     un_par_artiste(conn, station, busy, now, rep)
     finir_sejours(conn, station, cfg, busy, now, rep)

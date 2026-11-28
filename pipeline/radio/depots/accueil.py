@@ -14,6 +14,7 @@ accepté devient un titre de provenance `depot`, noté par `gout`, puis publié 
 import json
 import shutil
 import sqlite3
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,13 +29,22 @@ REFUSES = "refuses"
 FICHE = "fiche.json"
 FAMILLES = ("nouveautes", "decouvertes")
 AUDIO = frozenset({".mp3", ".flac", ".wav", ".aif", ".aiff", ".ogg", ".opus", ".m4a"})
+# Un dépôt dont un fichier a bougé depuis moins longtemps est peut-être encore en cours de copie :
+# il paraîtrait illisible ou trop court, et serait refusé pour de bon. Il attend la passe suivante.
+ATTENTE_COPIE_S = 600
 
 
 @dataclass
 class RapportDepots:
     n_seen: int = 0
     n_added: int = 0
+    n_waiting: int = 0
     refused: Counter[str] = field(default_factory=Counter)
+
+
+def _en_copie(folder: Path) -> bool:
+    limit = time.time() - ATTENTE_COPIE_S
+    return any(p.stat().st_mtime > limit for p in (folder, *folder.iterdir()))
 
 
 class _Refus(Exception):
@@ -73,7 +83,11 @@ def _accueillir(conn: sqlite3.Connection, folder: Path, cfg: DepotsConfig, now: 
     if file.stat().st_size > cfg.taille_max_mo * 1_000_000:
         raise _Refus("fichier trop gros")
     fiche = _fiche(folder)
-    if fiche.get("declaration_ia") is True:
+    declared = fiche.get("declaration_ia")
+    if declared is not None and not isinstance(declared, bool):
+        # « true » ou « oui » en texte : une déclaration ambiguë, qu'on ne devine pas.
+        raise _Refus("fiche : declaration_ia n'est pas un booléen")
+    if declared is True:
         raise _Refus("déclaré généré par IA")
     try:
         p = probe(file)
@@ -149,6 +163,9 @@ def accueillir_depots(
             continue
         if folder.name in known:
             continue  # déjà accueilli : il attend sa note ou sa publication
+        if _en_copie(folder):
+            rep.n_waiting += 1
+            continue
         rep.n_seen += 1
         try:
             _accueillir(conn, folder, cfg, now)

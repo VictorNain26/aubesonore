@@ -32,8 +32,10 @@ CREATE TABLE artistes (
 
 -- Un titre est de la bibliothèque (plex_key, plays) ou un dépôt (depot, famille). Le fichier est
 -- celui de Plex, ou celui du dépôt tant qu'il n'est ni publié ni effacé.
+-- AUTOINCREMENT : un identifiant n'est jamais redonné, car votes, antenne et reperes_sortis le
+-- gardent sans clé étrangère (https://www.sqlite.org/autoinc.html).
 CREATE TABLE titres (
-    titre_id   INTEGER PRIMARY KEY,
+    titre_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     artiste_id INTEGER NOT NULL REFERENCES artistes (artiste_id),
     title      TEXT NOT NULL,
     album      TEXT NOT NULL DEFAULT '',

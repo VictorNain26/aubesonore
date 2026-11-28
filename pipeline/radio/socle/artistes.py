@@ -5,9 +5,15 @@ import sqlite3
 from radio.socle.noms import normalize
 
 
+def cle_artiste(name: str) -> str:
+    """La clé d'un artiste : deux écritures d'un même nom (accents, casse, « feat. ») donnent la
+    même."""
+    return normalize(name) or name.strip().casefold()
+
+
 def artiste(conn: sqlite3.Connection, name: str) -> int:
     """L'artiste de ce nom, créé au besoin ; deux écritures d'un même nom sont un même artiste."""
-    key = normalize(name) or name.strip().casefold()
+    key = cle_artiste(name)
     conn.execute(
         "INSERT INTO artistes (name, name_key) VALUES (?, ?) ON CONFLICT (name_key) DO NOTHING",
         (name.strip(), key),
