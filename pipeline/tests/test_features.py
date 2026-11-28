@@ -87,7 +87,7 @@ def test_titles_on_air_are_measured_once_and_missing_files_named(tmp_path: Path)
     _mp3(media / "repos" / "2.mp3")
     # Le titre au repos est mesuré aussi : il reviendra au fond.
     conn.executemany(
-        "INSERT INTO antenne VALUES (?, 'telecharge', ?, ?, ?, ?, 'd', 'd')",
+        "INSERT INTO antenne VALUES (?, ?, ?, ?, ?, 'd', 'd')",
         [
             (1, "decouvertes", 1, "s1", "antenne/1.mp3"),
             (2, "repos", 2, "s2", "repos/2.mp3"),
@@ -120,7 +120,7 @@ def test_a_file_whose_cues_cannot_be_read_is_a_failed_measure(tmp_path: Path) ->
     (media / "antenne" / "1.mp3").write_bytes(b"pas de l'audio")
     _mp3(media / "antenne" / "2.mp3")
     conn.executemany(
-        "INSERT INTO antenne VALUES (?, 'telecharge', 'decouvertes', ?, ?, ?, 'd', 'd')",
+        "INSERT INTO antenne VALUES (?, 'decouvertes', ?, ?, ?, 'd', 'd')",
         [(1, 1, "s1", "antenne/1.mp3"), (2, 2, "s2", "antenne/2.mp3")],
     )
     conn.commit()
@@ -158,7 +158,7 @@ def test_a_measure_of_another_model_is_replaced_in_place(tmp_path: Path) -> None
     for tid in (1, 2):
         _mp3(media / "antenne" / f"{tid}.mp3")
     conn.executemany(
-        "INSERT INTO antenne VALUES (?, 'telecharge', 'decouvertes', ?, ?, ?, 'd', 'd')",
+        "INSERT INTO antenne VALUES (?, 'decouvertes', ?, ?, ?, 'd', 'd')",
         [(1, 1, "s1", "antenne/1.mp3"), (2, 2, "s2", "antenne/2.mp3")],
     )
     conn.executemany(

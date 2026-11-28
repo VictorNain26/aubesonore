@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
-from radio.gout.modele import Fournee, entrainer
+from radio.gout.modele import Attente, entrainer
 from radio.socle.config import GoutConfig
 from radio.votes.etat import charger_etat
 from radio.votes.tirage import tirer_bulletins
@@ -17,7 +17,6 @@ def test_status_measures_the_serving_model_and_the_page_yes_rate(tmp_path: Path)
     add_vote(conn, 200600, "examen", "oui")
     add_vote(conn, 300600, "examen", "non", at="2026-09-25T09:00:00+00:00")
     add_vote(conn, 300700, "lecon", "non", at="2026-09-01T09:00:00+00:00")  # hors 7 jours
-    conn.execute("INSERT INTO fournees VALUES (1, 'd', 'd', 'done')")
     conn.execute("INSERT INTO modeles VALUES (9, 'd', 'f', 0, 'v', '{\"votes\": 0}', '{}')")
     conn.execute("INSERT INTO tirages VALUES (1, ?, 9)", (NOW,))
     conn.execute(
@@ -48,5 +47,5 @@ def test_status_without_a_model_still_counts_ballots(tmp_path: Path) -> None:
     assert st.modele_id is None and st.exam_auc is None
     assert st.pending == 20
     assert st.last_selection == NOW
-    assert st.batch == Fournee(2, 48, 24, 0)
+    assert st.batch == Attente(96, 48, 0)
     assert st.stale_selection_days == 1

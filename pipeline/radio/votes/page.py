@@ -1,34 +1,30 @@
 """Page de vote : une page pour le téléphone, un geste par titre.
 
 - Chaque requête doit porter un jeton Cloudflare Access valide.
-- L'extrait est servi par la page elle-même. Le serveur demande à Deezer une URL fraîche
-  (signée, elle expire) et relaie l'audio : l'URL ne quitte jamais le serveur et n'est jamais
-  journalisée.
+- L'écoute est servie par la page elle-même, depuis le fichier local du titre : celui du dépôt
+  tant qu'il attend, sinon la copie d'antenne d'AzuraCast. Seuls les fichiers sous ces deux
+  dossiers sont servis.
 - Le vote est enregistré tout de suite en SQLite ; la page passe au titre suivant.
 - /semaine relit les votes de la dernière sélection et permet de les corriger jusqu'à la passe
   suivante (radio/votes/tirage.py).
-- /suivi montre le parcours des sources et ce qui est à ajuster (radio/votes/suivi.py).
+- /suivi montre le parcours des dépôts et ce qui est à ajuster (radio/votes/suivi.py).
 - Fonctions synchrones : FastAPI les exécute dans son pool de fils, une connexion SQLite par
   requête.
 """
 
 import html
 import logging
-import os
-import tempfile
+import mimetypes
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal
 
 import jwt
 from fastapi import Depends, FastAPI, Form, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
-from starlette.background import BackgroundTask
 
-from radio.socle.config import NouveautesConfig
 from radio.socle.db import connect
-from radio.sources.deezer import DeezerError, DeezerTrack, DeezerUnavailable
 from radio.votes.acces import HEADER
 from radio.votes.suivi import Suivi, load_suivi, pct
 from radio.votes.tirage import (
@@ -76,12 +72,6 @@ border:1px solid var(--doux)}
 """
 
 _CHOICES = (("oui", "Oui"), ("non", "Non"), ("passer", "Passer"))
-
-
-class PreviewSource(Protocol):
-    def track(self, track_id: int) -> tuple[DeezerTrack, str | None] | None: ...
-
-    def download(self, url: str) -> bytes: ...
 
 
 def _shell(body: str) -> str:
@@ -158,30 +148,52 @@ def _suivi_page(s: Suivi) -> str:
         return "<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in cells) + "</tr>"
 
     flows = "".join(
-        row([f.key, str(f.candidates), str(f.retenu), str(f.ready), str(f.failed), str(f.on_air)])
-        for f in s.flows
+        row([f.famille, str(f.depots), str(f.notes), str(f.retenu), str(f.on_air)]) for f in s.flows
     )
     rates = "".join(
-        row([k, pct(r.rate), f"{pct(r.low)} - {pct(r.high)}", str(r.n)]) for k, r in s.by_source
+        row([k, pct(r.rate), f"{pct(r.low)} - {pct(r.high)}", str(r.n)]) for k, r in s.by_family
     )
     adjust = "".join(f"<li>{html.escape(a)}</li>" for a in s.to_adjust) or "<li>rien</li>"
-    run = f" (fournée n°{s.fournee_id})" if s.fournee_id else ""
     return _shell(
-        "<h1>Suivi des sources</h1>"
+        "<h1>Suivi des dépôts</h1>"
         f"<h2>À ajuster</h2><ul>{adjust}</ul>"
-        f"<h2>Parcours{run}</h2><table><tr><th>Source</th><th>Cand.</th><th>Retenus</th>"
-        f"<th>Prêts</th><th>Échecs</th><th>Antenne</th></tr>{flows}</table>"
-        "<h2>Oui à l'examen</h2><table><tr><th>Source</th><th>Oui</th><th>IC 95 %</th>"
+        "<h2>Parcours</h2><table><tr><th>Famille</th><th>Dépôts</th><th>Notés</th>"
+        f"<th>Retenus</th><th>Antenne</th></tr>{flows}</table>"
+        "<h2>Oui à l'examen</h2><table><tr><th>Famille</th><th>Oui</th><th>IC 95 %</th>"
         f"<th>Votes</th></tr>{rates}</table>"
         '<p><a href="/">Retour au vote</a></p>'
     )
 
 
+def _audio_file(db_path: Path, tid: int, depots: Path, media: Path) -> Path | None:
+    """Le fichier à faire écouter : l'audio du dépôt tant qu'il attend, sinon la copie d'antenne.
+    Seulement sous l'un des deux dossiers connus."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT t.file, n.path FROM titres t LEFT JOIN antenne n USING (titre_id) "
+            "WHERE t.titre_id = ?",
+            (tid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    candidates = [(Path(str(row[0])), depots)] if row[0] else []
+    if row[1]:
+        candidates.append((media / str(row[1]), media))
+    for path, root in candidates:
+        resolved = path.resolve()
+        if resolved.is_relative_to(root.resolve()) and resolved.is_file():
+            return resolved
+    return None
+
+
 def create_app(
     db_path: Path,
-    deezer: PreviewSource,
     verify: Callable[[str], None],
-    fresh: NouveautesConfig | None = None,
+    depots: Path,
+    media: Path,
 ) -> FastAPI:
     def access(
         cf_access_jwt_assertion: Annotated[str | None, Header(alias=HEADER)] = None,
@@ -209,9 +221,6 @@ def create_app(
             conn.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    # FileResponse ne lance pas sa tâche de nettoyage quand il répond 400 ou 416 à un Range
-    # invalide : les extraits vivent dans un répertoire supprimé avec l'application.
-    app.state.extraits = tempfile.TemporaryDirectory(prefix="radio-extraits-")
     guarded = [Depends(access)]
 
     @app.get("/", response_class=HTMLResponse, dependencies=guarded)
@@ -226,7 +235,7 @@ def create_app(
     def suivi() -> str:
         conn = connect(db_path)
         try:
-            return _suivi_page(load_suivi(conn, fresh or NouveautesConfig()))
+            return _suivi_page(load_suivi(conn))
         finally:
             conn.close()
 
@@ -255,29 +264,15 @@ def create_app(
     def extrait(tid: int) -> Response:
         if tid not in {b.titre_id for b in waiting()} | {c.bulletin.titre_id for c in week()}:
             raise HTTPException(404, "Titre inconnu")
-        try:
-            found = deezer.track(tid)
-            if found is None or found[1] is None:
-                logger.warning("preview unavailable for %s (%s)", tid, "no preview")
-                raise HTTPException(404, "Extrait indisponible")
-            audio = deezer.download(found[1])
-        except DeezerError as e:
-            logger.warning("preview unavailable for %s (%s)", tid, type(e).__name__)
-            raise HTTPException(404, "Extrait indisponible") from None
-        except DeezerUnavailable as e:
-            logger.warning("preview unavailable for %s (%s)", tid, type(e).__name__)
-            raise HTTPException(503, "Deezer indisponible, réessayer plus tard") from None
-
-        # FileResponse gère Range : iOS Safari sonde l'extrait (`bytes=0-1`) avant de le lire.
-        with tempfile.NamedTemporaryFile(
-            suffix=".mp3", dir=app.state.extraits.name, delete=False
-        ) as f:
-            f.write(audio)
+        path = _audio_file(db_path, tid, depots, media)
+        if path is None:
+            logger.warning("audio unavailable for %s", tid)
+            raise HTTPException(404, "Écoute indisponible")
+        # FileResponse gère Range : iOS Safari sonde l'audio (`bytes=0-1`) avant de le lire.
         return FileResponse(
-            f.name,
-            media_type="audio/mpeg",
+            path,
+            media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
             headers={"Cache-Control": "no-store"},
-            background=BackgroundTask(os.unlink, f.name),
         )
 
     return app

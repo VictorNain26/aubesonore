@@ -19,14 +19,14 @@ def _rng(seed: int = 0) -> np.random.Generator:
     return np.random.default_rng(seed)
 
 
-def test_exam_from_latest_batch_lesson_most_uncertain(tmp_path: Path) -> None:
+def test_exam_from_pending_depots_lesson_most_uncertain(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
     sel = tirer_bulletins(conn, _rng(), 10, 10, NOW, floor=NO_FLOOR)
     assert sel.tirage_id == 1 and sel.modele_id == 1
-    assert sel.fournee_id == 2 and sel.n_batch == 48
+    assert sel.n_batch == 96  # aimés et rejetés en attente ; le fond 4000+ n'attend plus
     assert len(sel.exam) == 10
-    assert all(t // 100 % 100 >= 6 for t in sel.exam)  # dernière fournée : artistes 6 à 11
+    assert all(2000 <= t // 100 < 4000 for t in sel.exam)
     assert len(sel.lesson) == 10
     assert len({t // 100 for t in sel.lesson}) == 10  # un par artiste
     assert not {t // 100 for t in sel.exam} & {t // 100 for t in sel.lesson}
@@ -48,7 +48,7 @@ def test_lesson_is_the_closest_to_the_cut_outside_exam_artists(tmp_path: Path) -
 def test_lesson_measures_each_family_against_its_own_cut(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    # Les rejetés de la dernière fournée deviennent des nouveautés ; leur meilleur titre (k = 0,
+    # Les rejetés des artistes 6 à 11 deviennent des nouveautés ; leur meilleur titre (k = 0,
     # note 0,4375) est retenu : c'est la coupure des nouveautés, loin de celle des découvertes.
     as_news(conn, 300600)
     conn.execute("UPDATE notes SET retenu = 1 WHERE titre_id >= 300600 AND score > 0.43")
@@ -61,7 +61,7 @@ def test_lesson_measures_each_family_against_its_own_cut(tmp_path: Path) -> None
 def test_a_family_without_retained_title_takes_its_floor_as_cut(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    # Nouveautés de la dernière fournée toutes sous le plancher de 0,4 : aucune retenue. Sans
+    # Nouveautés (rejetés des artistes 6 à 11) toutes sous le plancher de 0,4 : aucune retenue. Sans
     # coupure, elles n'auraient aucune leçon ; le plancher en tient lieu, et les plus proches
     # sont les k = 1 (0,375), pas les k = 0 (0,4375).
     as_news(conn, 300600)
@@ -75,7 +75,7 @@ def test_a_family_without_retained_title_takes_its_floor_as_cut(tmp_path: Path) 
 def test_the_floor_is_the_cut_while_it_keeps_news_off_air(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    # Dernière fournée : les aimés 2006 à 2008 et les rejetés 3006 à 3011 sont des nouveautés.
+    # Les aimés 2006 à 2008 et les rejetés 3006 à 3011 sont des nouveautés.
     # Les aimés passent le plancher de 0,45 ; les rejetés, sous lui, ont été écartés alors que le
     # quota restait : la limite réelle est le plancher, pas la plus basse note retenue (0,5625).
     as_news(conn, 200600, 200899)
@@ -93,12 +93,9 @@ def test_the_floor_is_the_cut_while_it_keeps_news_off_air(tmp_path: Path) -> Non
 def test_a_family_without_floor_nor_retained_title_gets_no_lesson(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    # Aucune découverte retenue dans la dernière fournée, et pas de plancher : la famille n'a pas
-    # de coupure ; une coupure à 0 enverrait en leçon ses rejets les plus nets.
-    conn.execute(
-        "UPDATE notes SET retenu = 0 WHERE titre_id IN "
-        "(SELECT titre_id FROM candidats WHERE fournee_id = 2)"
-    )
+    # Aucune découverte retenue, et pas de plancher : la famille n'a pas de coupure ; une coupure
+    # à 0 enverrait en leçon ses rejets les plus nets.
+    conn.execute("UPDATE notes SET retenu = 0")
     conn.commit()
     sel = tirer_bulletins(conn, _rng(), 0, 10, NOW, floor=NO_FLOOR)
     assert sel.lesson == []
@@ -107,17 +104,13 @@ def test_a_family_without_floor_nor_retained_title_gets_no_lesson(tmp_path: Path
 def test_exam_splits_evenly_between_discoveries_and_fresh_picks(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    # Dernière fournée : 24 voisins aimés et 24 nouveautés ; puis 2 nouveautés seulement.
+    # 72 découvertes et 24 nouveautés en attente ; puis 2 nouveautés seulement.
     as_news(conn, 300600)
-    conn.commit()
     sel = tirer_bulletins(conn, _rng(), 10, 0, NOW, floor=NO_FLOOR)
     assert sum(t >= 300600 for t in sel.exam) == 5 and len(sel.exam) == 10
 
     conn.execute("DELETE FROM bulletins")
-    conn.execute(
-        "UPDATE candidats SET source = 'voisin', seed_artist_id = 1000, detail = NULL, "
-        "neighbour_artist_id = titre_id / 100 WHERE titre_id >= 300602"
-    )
+    conn.execute("UPDATE titres SET famille = 'decouvertes' WHERE titre_id >= 300602")
     conn.commit()
     sel = tirer_bulletins(conn, _rng(), 10, 0, NOW, floor=NO_FLOOR)
     assert sum(t in (300600, 300601) for t in sel.exam) == 2 and len(sel.exam) == 10
@@ -157,18 +150,27 @@ def test_votes_empty_the_queue_and_titles_never_return(tmp_path: Path) -> None:
     second = tirer_bulletins(conn, _rng(1), 10, 10, NOW, floor=NO_FLOOR)
     shown = set(first.exam) | set(first.lesson)
     assert not (set(second.exam) | set(second.lesson)) & shown
-    batch_shown = {t for t in shown if t // 100 % 100 >= 6}
-    assert second.n_batch == 48 - len(batch_shown)
+    assert second.n_batch == 96 - len(shown)
 
 
 def test_small_pool_gives_what_there_is(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    sel = tirer_bulletins(conn, _rng(), 60, 0, NOW, floor=NO_FLOOR)
-    assert len(sel.exam) == 48 and sel.lesson == []
+    sel = tirer_bulletins(conn, _rng(), 120, 0, NOW, floor=NO_FLOOR)
+    assert len(sel.exam) == 96 and sel.lesson == []
 
 
-def test_exam_covers_the_whole_batch_and_remembers_the_verdict(tmp_path: Path) -> None:
+def test_a_depot_without_its_audio_is_never_drawn(tmp_path: Path) -> None:
+    # La page doit pouvoir le faire écouter : un dépôt publié ou effacé n'est plus tirable.
+    conn = make_model_db(tmp_path)
+    serve_scores(conn)
+    conn.execute("UPDATE titres SET file = NULL WHERE titre_id >= 300000")
+    conn.commit()
+    sel = tirer_bulletins(conn, _rng(), 120, 0, NOW, floor=NO_FLOOR)
+    assert len(sel.exam) == 48 and all(t < 300000 for t in sel.exam)
+
+
+def test_exam_covers_the_whole_pool_and_remembers_the_verdict(tmp_path: Path) -> None:
     # Tiré parmi les seuls retenus, l'examen tronquait les notes du modèle en service et
     # favorisait tout challenger à la promotion.
     conn = make_model_db(tmp_path)

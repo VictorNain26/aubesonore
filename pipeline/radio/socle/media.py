@@ -1,5 +1,6 @@
-"""Outils sur les fichiers audio, partagés par l'acquisition, l'antenne et les mesures : ffprobe,
-ffmpeg et rsgain, appelés avec un délai, et les balises écrites dans les fichiers d'antenne.
+"""Outils sur les fichiers audio, partagés par les dépôts, l'antenne et les mesures : ffprobe,
+ffmpeg et rsgain, appelés avec un délai, les balises lues dans les fichiers sources et celles
+écrites dans les fichiers d'antenne.
 
 Points de coupe : ceux de l'AutoCue interne de Liquidsoap 2.4.5 (`autocue.liq`), calculés une
 fois ici plutôt qu'à chaque passage, et écrits en balises `cue_in` et `cue_out` qu'AzuraCast lit
@@ -9,6 +10,7 @@ et retire de la durée du titre (`StationMedia::getCalculatedLength`, 0.23.8).
 import json
 import math
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,12 +153,55 @@ def _cue_metadata(cue: Cue) -> list[str]:
 class Tags:
     artist: str
     title: str
-    deezer_id: int
     album: str
     cover: bytes | None
     # Écrit en trame TSRC : AzuraCast la lit (getID3) dans le champ `isrc` du média, que le
     # site lit dans le titre en cours (`docs/vision.md` à la racine du dépôt, §4.4).
     isrc: str | None = None
+
+
+def read_tags(path: Path) -> dict[str, str]:
+    """Balises du fichier source, clés en minuscules (`artist`, `title`, `album`, `isrc` ou
+    `tsrc`…)."""
+    return _format_tags(path)
+
+
+def cover_of(path: Path) -> bytes | None:
+    """La pochette intégrée au fichier source, ou None s'il n'en a pas. Rien n'est écrit à côté
+    du fichier source : celui d'un repère est dans la bibliothèque Plex, qu'on ne fait que lire."""
+    with tempfile.TemporaryDirectory(prefix="radio-pochette-") as tmp:
+        out = Path(tmp) / "cover.jpg"
+        try:
+            run_tool(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(path),
+                    "-an",
+                    "-map",
+                    "0:v:0?",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "copy",
+                    "-f",
+                    "image2",
+                    str(out),
+                ]
+            )
+            data = out.read_bytes() if out.exists() else b""
+        except ToolError:
+            data = b""
+    return data or None
+
+
+def isrc_of(tags: dict[str, str]) -> str | None:
+    """L'ISRC des balises (TSRC en ID3, ISRC en Vorbis), normalisé en 12 caractères, sinon None."""
+    raw = (tags.get("isrc") or tags.get("tsrc") or "").replace("-", "").strip().upper()
+    return raw if len(raw) == 12 and raw.isalnum() else None
 
 
 def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None:
@@ -204,8 +249,6 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
                 f"title={tags.title}",
                 "-metadata",
                 f"album={tags.album}",
-                "-metadata",
-                f"comment=deezer:{tags.deezer_id}",
                 *(["-metadata", f"TSRC={tags.isrc}"] if tags.isrc else []),
                 *(_cue_metadata(cue) if cue is not None else []),
                 "-f",

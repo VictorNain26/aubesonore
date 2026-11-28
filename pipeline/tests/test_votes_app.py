@@ -1,4 +1,3 @@
-import logging
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -7,11 +6,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from radio.socle.db import connect
-from radio.sources.deezer import DeezerError, DeezerUnavailable
 from radio.votes.acces import HEADER
 from radio.votes.page import create_app
 from radio.votes.tirage import Bulletin, bulletins_en_attente, tirer_bulletins
-from tests.factories import OK, SIGNED, PreviewDeezer, verify
+from tests.factories import AUDIO, OK, depot_files, verify
 from tests.model_factory import NO_FLOOR, NOW, make_model_db, serve_scores
 
 
@@ -19,13 +17,14 @@ from tests.model_factory import NO_FLOOR, NOW, make_model_db, serve_scores
 def db(tmp_path: Path) -> Path:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    depot_files(conn, tmp_path / "depots")
     tirer_bulletins(conn, np.random.default_rng(0), 10, 10, NOW, floor=NO_FLOOR)
     conn.close()
     return tmp_path / "radio.db"
 
 
-def _client(db: Path, deezer: PreviewDeezer | None = None) -> TestClient:
-    return TestClient(create_app(db, deezer or PreviewDeezer(), verify))
+def _client(db: Path) -> TestClient:
+    return TestClient(create_app(db, verify, db.parent / "depots", db.parent / "media"))
 
 
 def _first(db: Path) -> Bulletin:
@@ -160,41 +159,59 @@ def test_empty_queue_says_so(db: Path) -> None:
     assert "Rien à écouter" in r.text
 
 
-def test_preview_is_relayed_and_its_url_never_leaks(
-    db: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG)
+def test_the_local_depot_file_is_served(db: Path) -> None:
     b = _first(db)
-    deezer = PreviewDeezer()
-    c = _client(db, deezer)
+    c = _client(db)
     r = c.get(f"/extrait/{b.titre_id}", headers=OK)
-    assert r.status_code == 200 and r.content == b"ID3-mp3"
+    assert r.status_code == 200 and r.content == AUDIO
     assert r.headers["content-type"] == "audio/mpeg"
     assert r.headers["cache-control"] == "no-store"
-    assert deezer.urls == [SIGNED]
-    page = c.get("/", headers=OK).text
-    assert "dzcdn" not in page and "hdnea" not in page
-    assert "dzcdn" not in caplog.text and "hdnea" not in caplog.text
     assert c.get("/extrait/400000", headers=OK).status_code == 404  # pas en attente
 
 
-@pytest.mark.parametrize(
-    ("deezer", "status"),
-    [
-        (PreviewDeezer(preview=None), 404),
-        (PreviewDeezer(fail=DeezerError("code 800")), 404),
-        (PreviewDeezer(fail=DeezerUnavailable("HTTP 503")), 503),
-    ],
-)
-def test_preview_failures(db: Path, deezer: PreviewDeezer, status: int) -> None:
+def test_the_on_air_copy_is_served_once_the_depot_audio_is_gone(db: Path) -> None:
     b = _first(db)
-    r = _client(db, deezer).get(f"/extrait/{b.titre_id}", headers=OK)
-    assert r.status_code == status
+    media = db.parent / "media" / "antenne"
+    media.mkdir(parents=True)
+    (media / f"{b.titre_id}.mp3").write_bytes(b"on-air")
+    conn = connect(db)
+    conn.execute("UPDATE titres SET file = NULL WHERE titre_id = ?", (b.titre_id,))
+    conn.execute(
+        "INSERT INTO antenne VALUES (?, 'decouvertes', 1, 's', ?, 'd', 'd')",
+        (b.titre_id, f"antenne/{b.titre_id}.mp3"),
+    )
+    conn.commit()
+    conn.close()
+    r = _client(db).get(f"/extrait/{b.titre_id}", headers=OK)
+    assert r.status_code == 200 and r.content == b"on-air"
+
+
+@pytest.mark.parametrize("path", ["/etc/passwd", "../../outside.mp3"])
+def test_a_file_outside_the_two_roots_is_never_served(db: Path, tmp_path: Path, path: str) -> None:
+    b = _first(db)
+    outside = tmp_path / "outside.mp3"
+    outside.write_bytes(b"secret")
+    conn = connect(db)
+    target = path if path.startswith("/") else str(db.parent / "depots" / path)
+    conn.execute("UPDATE titres SET file = ? WHERE titre_id = ?", (target, b.titre_id))
+    conn.commit()
+    conn.close()
+    r = _client(db).get(f"/extrait/{b.titre_id}", headers=OK)
+    assert r.status_code == 404
+
+
+def test_a_missing_file_is_a_404(db: Path) -> None:
+    b = _first(db)
+    conn = connect(db)
+    (file,) = conn.execute("SELECT file FROM titres WHERE titre_id = ?", (b.titre_id,)).fetchone()
+    conn.close()
+    Path(file).unlink()
+    assert _client(db).get(f"/extrait/{b.titre_id}", headers=OK).status_code == 404
 
 
 def test_extrait_supports_byte_ranges(db: Path) -> None:
     # Safari iOS sonde l'extrait avec `Range: bytes=0-1` avant de le lire (Apple, Safari Web
-    # Content Guide) ; PreviewDeezer renvoie b"ID3-mp3", 7 octets.
+    # Content Guide) ; le fichier de test fait 7 octets.
     b = _first(db)
     c = _client(db)
     tid = b.titre_id
@@ -212,22 +229,7 @@ def test_extrait_supports_byte_ranges(db: Path) -> None:
     assert r.headers["accept-ranges"] == "bytes"
 
 
-def test_extraits_never_outlive_the_app(db: Path) -> None:
-    # Starlette ne lance pas la tâche de nettoyage sur un 416 : le fichier reste dans le
-    # répertoire de l'application, supprimé avec elle.
-    tid = _first(db).titre_id
-    app = create_app(db, PreviewDeezer(), verify)
-    c = TestClient(app)
-    folder = Path(app.state.extraits.name)
-    assert c.get(f"/extrait/{tid}", headers=OK).status_code == 200
-    assert list(folder.iterdir()) == []
-    assert c.get(f"/extrait/{tid}", headers={**OK, "Range": "bytes=9-"}).status_code == 416
-    assert len(list(folder.iterdir())) == 1
-    app.state.extraits.cleanup()
-    assert not folder.exists()
-
-
-def test_the_follow_up_page_is_guarded_and_shows_each_source(db: Path) -> None:
+def test_the_follow_up_page_is_guarded_and_shows_each_family(db: Path) -> None:
     client = _client(db)
     assert client.get("/suivi").status_code == 403
     conn = connect(db)
@@ -236,12 +238,13 @@ def test_the_follow_up_page_is_guarded_and_shows_each_source(db: Path) -> None:
     client.post("/vote", data={"tid": str(exam.titre_id), "choix": "oui"}, headers=OK)
     page = client.get("/suivi", headers=OK)
     assert page.status_code == 200
-    assert "Suivi des sources" in page.text
-    assert "hypem : rien de neuf" in page.text  # source attendue, absente de la fournée
-    # Each table has its rows: the batch's path per source, then the exam's « oui » per source.
+    assert "Suivi des dépôts" in page.text
+    # Each table has its rows: the path per family, then the exam's « oui » per family.
     flows, rates = page.text.split("<table>")[1:]
-    assert "<tr><td>voisin</td><td>48</td><td>24</td><td>0</td><td>0</td><td>0</td></tr>" in flows
-    assert "<td>voisin</td>" in rates and rates.split("</table>")[0].endswith("<td>1</td></tr>")
+    # 144 dépôts (aimés, rejetés, fond), 96 notés (en attente), 48 retenus, aucun à l'antenne.
+    assert "<tr><td>decouvertes</td><td>144</td><td>96</td><td>48</td><td>0</td></tr>" in flows
+    assert "<td>decouvertes</td>" in rates
+    assert rates.split("</table>")[0].endswith("<td>1</td></tr>")
 
 
 def test_the_page_offers_the_three_answers_for_the_title_shown(db: Path) -> None:

@@ -1,8 +1,15 @@
-"""Synchronisation Plex → bibliotheque. Plex fait autorité ; la base est un reflet."""
+"""Synchronisation Plex → titres. Plex fait autorité ; la base en est le reflet.
+
+Chaque titre de la section « Musique » devient un titre de provenance `bibliotheque`, avec son
+artiste (nom normalisé, docs/conception.md §2). Un titre dont l'artiste, le titre, la durée ou le
+fichier changent perd son empreinte : elle sera recalculée sur le nouveau fichier.
+"""
 
 import sqlite3
 from dataclasses import dataclass
 
+from radio.socle.artistes import artiste
+from radio.socle.noms import dedupe_key
 from radio.sources.plex import PlexTrack
 
 
@@ -24,33 +31,62 @@ def synchroniser_bibliotheque(
     if not tracks:
         raise BibliothequeVideError("Plex returned no track")
     known = {
-        r["plex_key"]: (r["artist"], r["title"], r["duration_ms"])
-        for r in conn.execute("SELECT plex_key, artist, title, duration_ms FROM bibliotheque")
+        str(r[0]): (str(r[1]), str(r[2]), r[3], r[4])
+        for r in conn.execute(
+            """
+            SELECT t.plex_key, a.name, t.title, t.duration_s, t.file
+            FROM titres t JOIN artistes a USING (artiste_id)
+            WHERE t.provenance = 'bibliotheque'
+            """
+        )
     }
     incoming = {t.key: t for t in tracks}
+
+    def shape(t: PlexTrack) -> tuple[str, str, float | None, str | None]:
+        return (
+            t.artist.strip(),
+            t.title,
+            None if t.duration_ms is None else t.duration_ms / 1000,
+            t.file,
+        )
+
     added = [t for t in tracks if t.key not in known]
-    changed = [
-        t for t in tracks if t.key in known and known[t.key] != (t.artist, t.title, t.duration_ms)
-    ]
+    changed = [t for t in tracks if t.key in known and known[t.key] != shape(t)]
     removed = [k for k in known if k not in incoming]
     with conn:
         conn.executemany(
-            "DELETE FROM rapprochements WHERE plex_key = ?", [(t.key,) for t in changed]
+            "DELETE FROM titres WHERE provenance = 'bibliotheque' AND plex_key = ?",
+            [(k,) for k in removed],
         )
-        conn.executemany("DELETE FROM bibliotheque WHERE plex_key = ?", [(k,) for k in removed])
         conn.executemany(
-            """
-            INSERT INTO bibliotheque
-                (plex_key, artist, title, album, duration_ms, plays, synced_at, file)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (plex_key) DO UPDATE SET
-                artist = excluded.artist, title = excluded.title, album = excluded.album,
-                duration_ms = excluded.duration_ms, plays = excluded.plays,
-                synced_at = excluded.synced_at, file = excluded.file
-            """,
-            [
-                (t.key, t.artist, t.title, t.album, t.duration_ms, t.plays, now, t.file)
-                for t in tracks
-            ],
+            "DELETE FROM empreintes WHERE titre_id = "
+            "(SELECT titre_id FROM titres WHERE plex_key = ?)",
+            [(t.key,) for t in changed],
         )
+        for t in tracks:
+            artist_id = artiste(conn, t.artist)
+            conn.execute(
+                """
+                INSERT INTO titres (artiste_id, title, album, duration_s, dedupe_key, provenance,
+                                    plex_key, plays, file, added_at)
+                VALUES (?, ?, ?, ?, ?, 'bibliotheque', ?, ?, ?, ?)
+                ON CONFLICT (plex_key) DO UPDATE SET
+                    artiste_id = excluded.artiste_id, title = excluded.title,
+                    album = excluded.album, duration_s = excluded.duration_s,
+                    dedupe_key = excluded.dedupe_key, plays = excluded.plays,
+                    file = excluded.file
+                """,
+                (
+                    artist_id,
+                    t.title,
+                    t.album,
+                    shape(t)[2],
+                    dedupe_key(t.artist, t.title),
+                    t.key,
+                    t.plays,
+                    t.file,
+                    now,
+                ),
+            )
+        conn.execute("DELETE FROM artistes WHERE artiste_id NOT IN (SELECT artiste_id FROM titres)")
     return RapportBibliotheque(len(tracks), len(added), len(changed), len(removed))

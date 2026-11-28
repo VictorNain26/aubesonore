@@ -17,11 +17,7 @@ from radio.socle.config import Settings
 from radio.socle.db import connect
 from radio.socle.epingles import ModelError
 from radio.socle.rapports import last_stages
-from radio.sources.deezer import DeezerArtist, DeezerTrack, DeezerUnavailable
-from radio.sources.hypem import HypemUnavailable
-from radio.sources.lastfm import LastfmUnavailable
 from radio.sources.plex import PlexTrack, SectionInterditeError
-from tests.factories import make_library
 
 runner = CliRunner()
 
@@ -34,23 +30,11 @@ class FakePlex:
         return self._tracks
 
 
-class FakeDeezer:
-    def __init__(self, fail: bool = False) -> None:
-        self.fail = fail
-
-    def search_tracks(self, query: str, limit: int = 10) -> list[DeezerTrack]:
-        if self.fail:
-            raise DeezerUnavailable("code 4")
-        if "Mannequin" in query:
-            return [DeezerTrack(7, "Mannequin", "Mannequin", 157, 1, 70, "Wire", True)]
-        return []
-
-
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cfg = tmp_path / "config"
     cfg.mkdir()
-    (cfg / "editorial.toml").write_text("[bibliotheque]\necart_duree_s = 3\n")
+    (cfg / "editorial.toml").write_text("")
     settings = Settings(
         _env_file=None,
         plex_token="tok",
@@ -66,19 +50,18 @@ def test_library_sync_end_to_end(env: Path, monkeypatch: pytest.MonkeyPatch) -> 
     tracks = [
         PlexTrack("1", "Wire", "Mannequin", "Pink Flag", 157000, 2),
         PlexTrack("2", "Wire", "Nope", "Pink Flag", 100000, 0),
+        PlexTrack("3", "The Feelies", "Raised Eyebrows", "Crazy Rhythms", 180000, 0),
     ]
     monkeypatch.setattr(commandes.bibliotheque, "PlexSource", lambda *a: FakePlex(tracks))
-    monkeypatch.setattr(commandes.bibliotheque, "DeezerClient", lambda: FakeDeezer())
     res = runner.invoke(commandes.app, ["bibliotheque"])
     assert res.exit_code == 0, res.output
-    assert "Bibliothèque Plex : 2 titres (2 ajoutés, 0 modifiés, 0 retirés)" in res.stdout
     assert (
-        "Rapprochement Deezer : 2 à traiter → 1 trouvés, 1 non trouvés (sans résultat 1), "
-        "0 en erreur" in res.stdout
+        "Bibliothèque Plex : 3 titres, 2 artistes (3 ajoutés, 0 modifiés, 0 retirés)" in res.stdout
     )
-    assert "Couverture : 1 / 2 titres rapprochés (50,0 %)" in res.stdout
-    assert "Bibliothèque inscrite : 1 titres, 1 artistes (0 retirés)" in res.stdout
-    assert (env / "data" / "radio.db").exists()
+    with closing(connect(env / "data" / "radio.db")) as conn:
+        assert [(s, ok, c) for s, _, ok, c in last_stages(conn)] == [
+            ("bibliotheque", True, {"titres": 3, "artistes": 2, "retirés": 0})
+        ]
 
 
 def test_a_stage_waits_while_another_command_writes_the_base(
@@ -87,7 +70,6 @@ def test_a_stage_waits_while_another_command_writes_the_base(
     # Breaks if two commands can write the base at once, e.g. a Persistent timer catching up
     # after boot while the weekly pass runs.
     monkeypatch.setattr(commandes.bibliotheque, "PlexSource", lambda *a: FakePlex([]))
-    monkeypatch.setattr(commandes.bibliotheque, "DeezerClient", lambda: FakeDeezer())
     results: list[Result] = []
     (env / "data").mkdir()
     with (env / "data" / "radio.lock").open("w") as other_command:
@@ -116,18 +98,6 @@ def test_missing_config_exits_2(env: Path, monkeypatch: pytest.MonkeyPatch) -> N
     res = runner.invoke(commandes.app, ["bibliotheque"])
     assert res.exit_code == 2
     assert "PLEX_TOKEN" in res.output
-
-
-def test_deezer_unavailable_exits_1(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        commandes.bibliotheque,
-        "PlexSource",
-        lambda *a: FakePlex([PlexTrack("1", "Wire", "Mannequin", "P", 157000, 0)]),
-    )
-    monkeypatch.setattr(commandes.bibliotheque, "DeezerClient", lambda: FakeDeezer(fail=True))
-    res = runner.invoke(commandes.app, ["bibliotheque"])
-    assert res.exit_code == 1
-    assert "Deezer indisponible" in res.output
 
 
 def test_thousands_are_formatted_in_french() -> None:
@@ -162,7 +132,6 @@ def test_plex_error_exits_1_with_type_name(env: Path, monkeypatch: pytest.Monkey
 
 def test_empty_library_exits_1(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(commandes.bibliotheque, "PlexSource", lambda *a: FakePlex([]))
-    monkeypatch.setattr(commandes.bibliotheque, "DeezerClient", lambda: FakeDeezer())
     res = runner.invoke(commandes.app, ["bibliotheque"])
     assert res.exit_code == 1
     assert "Plex n'a renvoyé aucun titre" in res.output
@@ -186,107 +155,12 @@ def test_plex_token_never_leaks(env: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_urllib3_logs_are_silenced(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # urllib3 à WARNING peut journaliser l'URL complète, clé Last.fm comprise.
+    # urllib3 à WARNING peut journaliser l'URL complète, jeton compris.
     urllib3_logger = logging.getLogger("urllib3")
     monkeypatch.setattr(urllib3_logger, "level", logging.NOTSET)
     monkeypatch.setattr(commandes.bibliotheque, "PlexSource", lambda *a: FakePlex([]))
     runner.invoke(commandes.app, ["bibliotheque"])
     assert urllib3_logger.level == logging.ERROR
-
-
-class DiscoverFakes:
-    def __init__(self, fail: bool = False, empty_top: bool = False) -> None:
-        self.fail = fail
-        self.empty_top = empty_top
-
-    def related(self, artist_id: int) -> list[DeezerArtist]:
-        return [DeezerArtist(1, "Knife")] if artist_id == 83 else []
-
-    def top(self, artist_id: int, limit: int = 10) -> list[DeezerTrack]:
-        if self.empty_top:
-            return []
-        return [DeezerTrack(11, "Heartbeats", "Heartbeats", 200, 1000, 1, "Knife", True)]
-
-    def similar_artists(self, artist: str, limit: int = 100) -> list[str]:
-        if self.fail:
-            raise LastfmUnavailable("code 29")
-        return ["The Knife"]
-
-
-def _discover_env(monkeypatch: pytest.MonkeyPatch, env: Path, fakes: DiscoverFakes) -> None:
-    make_library(env / "data").close()
-    monkeypatch.setattr(commandes.decouverte, "DeezerClient", lambda: fakes)
-    monkeypatch.setattr(commandes.commun, "_lastfm", lambda s: fakes)
-
-
-def test_discover_command(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _discover_env(monkeypatch, env, DiscoverFakes())
-    res = runner.invoke(commandes.app, ["decouverte"])
-    assert res.exit_code == 0, res.output
-    assert (
-        "Découverte : passe n°1 (nouvelle), 2 graines → 1 voisins, 1 titres vus → 1 ajoutés, "
-        "0 doublons, 0 écartés (pas l'artiste principal ou sans extrait), 0 sautés"
-    ) in res.stdout
-
-
-def test_discover_unavailable_exits_1(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _discover_env(monkeypatch, env, DiscoverFakes(fail=True))
-    res = runner.invoke(commandes.app, ["decouverte"])
-    assert res.exit_code == 1
-    assert "Last.fm indisponible (code 29) : le travail fait est gardé" in res.output
-
-
-def test_discover_without_any_title_fails_as_deezer_down(
-    env: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _discover_env(monkeypatch, env, DiscoverFakes(empty_top=True))
-    res = runner.invoke(commandes.app, ["decouverte"])
-    assert res.exit_code == 1
-    assert "Deezer indisponible (aucun titre pour 1 voisins) : le travail fait est gardé" in (
-        res.output
-    )
-    with commandes.commun._db(commandes.commun._settings()) as conn:
-        assert [(s, ok) for s, _, ok, _ in last_stages(conn)] == [("decouverte", False)]
-
-
-def test_discover_without_lastfm_key_exits_2(env: Path) -> None:
-    res = runner.invoke(commandes.app, ["decouverte"])
-    assert res.exit_code == 2
-    assert "LASTFM_API_KEY" in res.output
-
-
-def test_discover_without_library_exits_1(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fakes = DiscoverFakes()
-    monkeypatch.setattr(commandes.decouverte, "DeezerClient", lambda: fakes)
-    monkeypatch.setattr(commandes.commun, "_lastfm", lambda s: fakes)
-    res = runner.invoke(commandes.app, ["decouverte"])
-    assert res.exit_code == 1
-    assert "radio bibliotheque" in res.output
-
-
-def test_negatives_sync_command(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (env / "config" / "negatives.toml").write_text(
-        '[[artist]]\nname = "Jul"\ndeezer_id = 900\ncategory = "commercial_fr"\n'
-    )
-
-    class Top:
-        def top(self, artist_id: int, limit: int = 10) -> list[DeezerTrack]:
-            return [DeezerTrack(1, "Tchikita", "Tchikita", 200, 1000, 900, "Jul", True)]
-
-    monkeypatch.setattr(commandes.decouverte, "DeezerClient", lambda: Top())
-    res = runner.invoke(commandes.app, ["negatifs"])
-    assert res.exit_code == 0, res.output
-    assert (
-        "Négatifs : 1 artistes (0 déjà importés) → 1 titres ajoutés, 0 doublons, 0 écartés, "
-        "0 sautés"
-    ) in res.stdout
-
-
-def test_negatives_sync_invalid_file_exits_2(env: Path) -> None:
-    (env / "config" / "negatives.toml").write_text('[[artist]]\nname = "X"\n')
-    res = runner.invoke(commandes.app, ["negatifs"])
-    assert res.exit_code == 2
-    assert "negatives.toml invalide" in res.output
 
 
 def test_signals_refuses_a_bad_model(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,24 +178,10 @@ def _stages(env: Path) -> list[tuple[str, bool, dict[str, object]]]:
         return [(s, ok, counts) for s, _, ok, counts in last_stages(conn)]
 
 
-def test_favoris_without_an_account_says_so(env: Path) -> None:
-    res = runner.invoke(commandes.app, ["favoris"])
-    assert res.exit_code == 0, res.output
-    assert "aucun compte configuré (nouveautes.compte_favoris_hypem)" in res.output
-    assert _stages(env) == [("favoris", True, {"compte": "aucun"})]
-
-
-def test_favoris_unreadable_fails_and_reports(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (env / "config" / "editorial.toml").write_text('[nouveautes]\ncompte_favoris_hypem = "u"\n')
-
-    def down(*a: object) -> None:
-        raise HypemUnavailable("HTTP 503")
-
-    monkeypatch.setattr(commandes.decouverte, "importer_favoris", down)
-    res = runner.invoke(commandes.app, ["favoris"])
-    assert res.exit_code == 1
-    assert "Favoris Hype Machine illisibles (HypemUnavailable : HTTP 503)" in res.output
-    assert [(s, ok) for s, ok, _ in _stages(env)] == [("favoris", False)]
+def test_the_removed_commands_are_gone(env: Path) -> None:
+    # Le circuit sans Deezer, Hype Machine, Last.fm ni Soulseek (docs/conception.md §1).
+    for gone in ("decouverte", "nouveautes", "favoris", "negatifs", "telechargement"):
+        assert runner.invoke(commandes.app, [gone]).exit_code == 2
 
 
 def test_mesures_refuses_missing_models(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:

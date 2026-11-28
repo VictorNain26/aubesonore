@@ -21,7 +21,8 @@ def test_connect_applies_migrations(tmp_path: Path) -> None:
     conn = connect(tmp_path / "radio.db")
     assert conn.execute("PRAGMA user_version").fetchone()[0] == N_MIGRATIONS
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"bibliotheque", "rapprochements"} <= names
+    assert {"artistes", "titres", "empreintes", "antenne", "rapports"} <= names
+    assert not names & {"bibliotheque", "rapprochements", "candidats", "telechargements"}
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     conn.close()
     # Rouvrir une base à jour ne rejoue aucune migration (un CREATE TABLE rejoué lèverait).
@@ -55,6 +56,40 @@ def test_the_stage_reports_take_the_new_stage_names(
     conn.close()
 
 
+def test_the_new_circuit_starts_from_an_empty_base_and_keeps_the_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Migration 019 : tout était indexé par les identifiants Deezer ; la base repart de zéro, sauf
+    # l'historique des étapes.
+    before = tmp_path / "migrations"
+    before.mkdir()
+    for script in sorted(MIGRATIONS.glob("*.sql"))[:18]:
+        shutil.copy(script, before)
+    monkeypatch.setattr("radio.socle.db.MIGRATIONS", before)
+    db = tmp_path / "radio.db"
+    with connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        conn.execute("INSERT INTO artistes VALUES (83, 'M83')")
+        conn.execute("INSERT INTO titres VALUES (101, 83, 'Wait', 'candidat', 'm83|wait', 'd')")
+        conn.execute("INSERT INTO votes VALUES (101, 'examen', 'oui', 'd')")
+        conn.execute(
+            "INSERT INTO rapports (invocation, stage, finished_at, ok, counts) "
+            "VALUES ('p', 'antenne', 't', 1, '{}')"
+        )
+    conn.close()
+    monkeypatch.setattr("radio.socle.db.MIGRATIONS", MIGRATIONS)
+    conn = connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == N_MIGRATIONS
+    for table in ("artistes", "titres", "votes", "empreintes", "antenne", "notes", "modeles"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
+    assert [tuple(r) for r in conn.execute("SELECT stage FROM rapports")] == [("antenne",)]
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(titres)")}
+    assert {"provenance", "plex_key", "depot", "famille", "isrc", "file"} <= columns
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+
 def test_a_migration_that_breaks_a_foreign_key_is_rolled_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -67,14 +102,14 @@ def test_a_migration_that_breaks_a_foreign_key_is_rolled_back(
     connect(db).close()
     name = f"{N_MIGRATIONS + 1:03d}_orpheline.sql"
     (scripts / name).write_text(
-        "INSERT INTO rapprochements VALUES ('absente', 'trouve', NULL, 1, 1, 'd');",
+        "INSERT INTO empreintes VALUES (999, 'audio_rate', NULL, 'm', 'd');",
         encoding="utf-8",
     )
     with pytest.raises(sqlite3.IntegrityError, match=f"clés étrangères rompues par {name}"):
         connect(db)
     raw = sqlite3.connect(db)
     assert raw.execute("PRAGMA user_version").fetchone()[0] == N_MIGRATIONS
-    assert raw.execute("SELECT COUNT(*) FROM rapprochements").fetchone()[0] == 0
+    assert raw.execute("SELECT COUNT(*) FROM empreintes").fetchone()[0] == 0
     raw.close()
 
 
@@ -144,34 +179,50 @@ def test_a_migration_running_in_another_process_is_not_replayed(
     check.close()
 
 
-def test_match_row_consistency_is_enforced(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("provenance", "plex_key", "depot", "famille"),
+    [
+        ("bibliotheque", None, None, None),  # un titre Plex a sa clé Plex
+        ("depot", None, "d1", None),  # un dépôt a sa famille
+        ("depot", None, None, "decouvertes"),  # et son dossier
+        ("depot", "p1", "d1", "decouvertes"),  # mais pas de clé Plex
+        ("depot", None, "d1", "fond"),  # famille inconnue
+    ],
+)
+def test_a_title_is_either_from_plex_or_a_depot(
+    tmp_path: Path, provenance: str, plex_key: str | None, depot: str | None, famille: str | None
+) -> None:
     conn = connect(tmp_path / "radio.db")
-    conn.execute(
-        "INSERT INTO bibliotheque VALUES ('k1', 'A', 'T', 'Al', 200000, 0, '2026-09-24', NULL)"
-    )
-    with pytest.raises(sqlite3.IntegrityError):
+    conn.execute("INSERT INTO artistes VALUES (1, 'A', 'a')")
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
         conn.execute(
-            "INSERT INTO rapprochements VALUES ('k1', 'trouve', NULL, NULL, NULL, '2026-09-24')"
+            "INSERT INTO titres (artiste_id, title, dedupe_key, provenance, plex_key, depot, "
+            "famille, added_at) VALUES (1, 'T', 'a|t', ?, ?, ?, ?, 'd')",
+            (provenance, plex_key, depot, famille),
         )
 
 
-def test_only_a_neighbour_candidate_has_a_seed(tmp_path: Path) -> None:
+def test_a_depot_isrc_is_unique(tmp_path: Path) -> None:
     conn = connect(tmp_path / "radio.db")
-    conn.execute("INSERT INTO artistes VALUES (1, 'A')")
-    conn.execute("INSERT INTO fournees VALUES (1, 'd', 'd', 'done')")
-    for tid in (1, 2):
-        conn.execute("INSERT INTO titres VALUES (?, 1, 'T', 'candidat', ?, 'd')", (tid, f"k{tid}"))
-    conn.execute("INSERT INTO candidats VALUES (1, 1, 'hypem', NULL, NULL, 'blog')")
-    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
-        conn.execute("INSERT INTO candidats VALUES (2, 1, 'hypem', 83, 1, 'blog')")
+    conn.execute("INSERT INTO artistes VALUES (1, 'A', 'a')")
+    insert = (
+        "INSERT INTO titres (artiste_id, title, isrc, dedupe_key, provenance, depot, famille, "
+        "added_at) VALUES (1, 'T', 'FRXXX2600001', ?, 'depot', ?, 'decouvertes', 'd')"
+    )
+    conn.execute(insert, ("a|t", "d1"))
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        conn.execute(insert, ("a|t2", "d2"))
 
 
 def test_editorial_loads_and_validates(tmp_path: Path) -> None:
     p = tmp_path / "editorial.toml"
-    p.write_text("[bibliotheque]\necart_duree_s = 3\n")
-    assert load_editorial(p).bibliotheque.ecart_duree_s == 3
-    p.write_text("[bibliotheque]\necart_duree_s = 60\n")
+    p.write_text("[depots]\ntaille_max_mo = 300\n")
+    assert load_editorial(p).depots.taille_max_mo == 300
+    p.write_text("[depots]\ntaille_max_mo = 5000\n")
     with pytest.raises(ValidationError):
+        load_editorial(p)
+    p.write_text("[decouverte]\ngraines_par_fournee = 15\n")
+    with pytest.raises(ValidationError):  # une section retirée n'est pas ignorée en silence
         load_editorial(p)
 
 
@@ -181,7 +232,7 @@ def test_shipped_editorial_is_valid() -> None:
 
 def test_env_example_copied_as_is_gives_the_defaults() -> None:
     s = Settings(_env_file=REPO_ROOT / ".env.example")
-    assert s.plex_token is None and s.lastfm_api_key is None
+    assert s.plex_token is None and s.depots_dir is None
     assert s.cf_access_team_domain is None
     assert s.azuracast_media_dir == Settings.model_fields["azuracast_media_dir"].default
 
@@ -210,6 +261,7 @@ def test_paths_derive_from_the_two_directories(tmp_path: Path) -> None:
     s = Settings(_env_file=None, RADIO_DATA_DIR=tmp_path / "data", RADIO_MODELS_DIR=tmp_path / "w")
     assert s.db_path == tmp_path / "data" / "radio.db"
     assert s.dossier_modeles == tmp_path / "data" / "models"
+    assert s.dossier_depots == tmp_path / "data" / "depots"
     assert s.effnet_model == tmp_path / "w" / "discogs-effnet-bs64-1.pb"
 
 
@@ -242,7 +294,7 @@ def test_core_imports_no_other_layer() -> None:
     # sur elle, jamais l'inverse.
     upward = {
         f"{path.name}: {name}"
-        for path in (REPO_ROOT / "radio" / "core").glob("*.py")
+        for path in (REPO_ROOT / "radio" / "socle").glob("*.py")
         for node in ast.walk(ast.parse(path.read_text()))
         if isinstance(node, ast.Import | ast.ImportFrom)
         for name in (

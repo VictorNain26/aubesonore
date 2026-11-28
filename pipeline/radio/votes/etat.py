@@ -13,7 +13,7 @@ import numpy as np
 
 from radio.empreintes.table import charger_empreintes
 from radio.gout.exemples import build_labels
-from radio.gout.modele import Fournee, TauxOui, auc, derniere_fournee, en_service, predict, taux_oui
+from radio.gout.modele import Attente, TauxOui, attente, auc, en_service, predict, taux_oui
 from radio.votes.tirage import bulletins_en_attente
 
 
@@ -28,7 +28,7 @@ class Etat:
     last_selection: str | None
     stale_selection_days: int | None
     recent_votes: int
-    batch: Fournee | None
+    batch: Attente | None
 
 
 def charger_etat(
@@ -72,5 +72,5 @@ def charger_etat(
         if last_selection is None
         else (now - datetime.fromisoformat(last_selection)).days,
         recent_votes=int(recent),
-        batch=derniere_fournee(conn),
+        batch=attente(conn),
     )

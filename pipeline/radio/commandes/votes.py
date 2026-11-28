@@ -15,7 +15,6 @@ from radio.commandes.commun import (
     _stage,
     app,
 )
-from radio.sources.deezer import DeezerClient
 from radio.votes.acces import AccessVerifier
 from radio.votes.page import create_app
 from radio.votes.tirage import (
@@ -51,19 +50,22 @@ def tirage() -> None:
         except AucunModeleEnServiceError:
             _fail("Aucun modèle en service : lancer radio gout", 1)
         except AucuneNoteError:
-            _fail("Le modèle en service n'a noté aucun candidat : lancer radio gout", 1)
+            # Au démarrage, ou une semaine sans dépôt : rien à faire écouter, pas une panne.
+            _record(conn, "tirage", True, {"dépôts notés": 0})
+            typer.echo("Aucun dépôt noté : pas de sélection cette semaine")
+            return
         _record(
             conn,
             "tirage",
             True,
-            {"examen": len(sel.exam), "leçon": len(sel.lesson), "fournée": sel.n_batch},
+            {"examen": len(sel.exam), "leçon": len(sel.lesson), "dépôts": sel.n_batch},
         )
     if sel.tirage_id is None:
-        typer.echo("Rien à présenter : tous les candidats notés ont déjà été présentés")
+        typer.echo("Rien à présenter : tous les dépôts notés ont déjà été présentés")
         return
     typer.echo(
-        f"Sélection n°{sel.tirage_id} (modèle n°{sel.modele_id}, fournée n°{sel.fournee_id}) : "
-        f"{_n(len(sel.exam))} d'examen parmi {_n(sel.n_batch)} titres de la fournée, "
+        f"Sélection n°{sel.tirage_id} (modèle n°{sel.modele_id}) : "
+        f"{_n(len(sel.exam))} d'examen parmi {_n(sel.n_batch)} dépôts en attente, "
         f"{_n(len(sel.lesson))} de leçon"
     )
 
@@ -77,8 +79,8 @@ def page_votes() -> None:
         _fail("CF_ACCESS_TEAM_DOMAIN et CF_ACCESS_AUD doivent être définis dans .env", 2)
     web = create_app(
         settings.db_path,
-        DeezerClient(),
         AccessVerifier(team, aud),
-        _editorial(settings).nouveautes,
+        settings.dossier_depots,
+        settings.azuracast_media_dir,
     )
     uvicorn.run(web, host=settings.votes_host, port=settings.votes_port)

@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 import radio.commandes as commandes
-from radio.gout.modele import Fournee, TauxOui
+from radio.gout.modele import Attente, TauxOui
 from radio.socle.config import Settings
 from radio.socle.rapports import record_stage
 from radio.votes.etat import Etat
@@ -46,7 +46,7 @@ def _st(**kw: Any) -> Etat:
         "last_selection": "2026-09-27T03:40:00+00:00",
         "stale_selection_days": 0,
         "recent_votes": 12,
-        "batch": Fournee(7, 400, 133, 0),
+        "batch": Attente(400, 133, 0),
     }
     base.update(kw)
     return Etat(**base)
@@ -56,10 +56,10 @@ def test_status_lines() -> None:
     lines = commandes.exploitation._status_lines(_st(), 7)
     assert "Modèle n°3 : AUC d'examen 0,800 sur 60" in lines
     assert "Taux de oui des retenus : 83,3 % [70,0 % - 91,0 %] sur 48 votes d'examen" in lines
-    assert "Dernière fournée (passe n°7) : 133 retenus sur 400 candidats" in lines
-    lines = commandes.exploitation._status_lines(_st(batch=Fournee(7, 400, 133, 5)), 7)
+    assert "Dépôts en attente : 133 retenus sur 400 notés" in lines
+    lines = commandes.exploitation._status_lines(_st(batch=Attente(400, 133, 5)), 7)
     assert (
-        "Dernière fournée (passe n°7) : 133 retenus sur 400 candidats, "
+        "Dépôts en attente : 133 retenus sur 400 notés, "
         "5 nouveautés écartées sous le plancher de score"
     ) in lines
     none = commandes.exploitation._status_lines(
@@ -97,7 +97,7 @@ def test_votes_select_draws_then_waits(full: Path) -> None:
     res = runner.invoke(commandes.app, ["tirage"])
     assert res.exit_code == 0, res.output
     assert (
-        "Sélection n°1 (modèle n°1, fournée n°2) : 10 d'examen parmi 48 titres de la fournée, "
+        "Sélection n°1 (modèle n°1) : 10 d'examen parmi 96 dépôts en attente, "
         "10 de leçon" in res.output
     )
     res = runner.invoke(commandes.app, ["tirage"])
@@ -109,9 +109,20 @@ def test_votes_select_draws_then_waits(full: Path) -> None:
         .fetchall()
     )
     assert stages == [
-        (1, '{"examen": 10, "leçon": 10, "fournée": 48}'),
+        (1, '{"examen": 10, "leçon": 10, "dépôts": 96}'),
         (1, '{"en attente de vote": 20}'),
     ]
+
+
+def test_votes_select_without_any_scored_depot_is_not_a_failure(full: Path) -> None:
+    # Au démarrage, ou une semaine sans dépôt : rien à faire écouter.
+    conn = make_model_db(full / "data")
+    conn.execute("INSERT INTO modeles VALUES (1, 'd', 'f', 1, 'v', '{}', '{}')")
+    conn.commit()
+    conn.close()
+    res = runner.invoke(commandes.app, ["tirage"])
+    assert res.exit_code == 0, res.output
+    assert "Aucun dépôt noté : pas de sélection cette semaine" in res.output
 
 
 def test_votes_select_without_model_fails(full: Path) -> None:
@@ -161,19 +172,13 @@ def test_report_prints_the_status(full: Path) -> None:
 
 def test_report_shows_the_last_run_of_each_stage(full: Path) -> None:
     conn = make_model_db(full / "data")
-    record_stage(conn, "decouverte", True, {"ajoutés": 3})
-    record_stage(conn, "telechargement", False, {"prêts": 0})
-    record_stage(conn, "decouverte", True, {"ajoutés": 7})
+    record_stage(conn, "depots", True, {"accueillis": 3})
+    record_stage(conn, "antenne", False, {"publiés": 0})
+    record_stage(conn, "depots", True, {"accueillis": 7})
     conn.close()
     res = runner.invoke(commandes.app, ["rapport"])
     assert res.exit_code == 0, res.output
     lines = res.output.splitlines()
     assert lines[0] == "Dernières étapes :"
-    assert lines[1].startswith("  decouverte (") and lines[1].endswith(") : ajoutés 7")
-    assert lines[2].startswith("✗ telechargement (")
-
-
-def test_acquire_requires_the_radio_soulseek_account(full: Path) -> None:
-    res = runner.invoke(commandes.app, ["telechargement"])
-    assert res.exit_code == 2
-    assert "SOULSEEK_USER et SOULSEEK_PASSWORD" in res.output
+    assert lines[1].startswith("  depots (") and lines[1].endswith(") : accueillis 7")
+    assert lines[2].startswith("✗ antenne (")

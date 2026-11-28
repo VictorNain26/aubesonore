@@ -1,10 +1,9 @@
-"""Bibliothèque d'antenne (docs/conception.md §7) : ce que le pipeline publie dans `antenne/`, et le
+"""Bibliothèque d'antenne (docs/conception.md §6) : ce que le pipeline publie dans `antenne/`, et le
 cycle de vie de chaque titre (docs/recherches/2026-10-02-cycle-de-vie.md §4).
 
 AzuraCast fait autorité : un titre de la base absent d'AzuraCast est oublié et compté ; un
-fichier d'`antenne/` ou de `repos/` inconnu du pipeline est compté, jamais supprimé. Une
-découverte n'est publiée qu'une fois : sortie de l'antenne, elle n'y revient pas. Un titre voté
-« non » en sort.
+fichier d'`antenne/` ou de `repos/` inconnu du pipeline est compté, jamais supprimé. Un dépôt
+n'est publié qu'une fois : sorti de l'antenne, il n'y revient pas. Un titre voté « non » en sort.
 
 Un titre sort par âge, jamais par score : le score choisit seulement qui est promu au fond. Le
 titre en cours et la file de l'AutoDJ ne bougent jamais : ils attendent la passe suivante.
@@ -24,11 +23,9 @@ from typing import Any, Protocol
 import numpy as np
 
 from radio.bibliotheque.poids import poids_ecoute
-from radio.decouverte.familles import FAMILY
 from radio.socle.config import AntenneConfig, GrilleConfig
-from radio.socle.media import ToolError, prepare, probe
+from radio.socle.media import Tags, ToolError, cover_of, isrc_of, prepare, probe, read_tags
 from radio.sources.azuracast import AzuracastError, Media
-from radio.sources.deezer import DeezerClient, DeezerError, tags_for
 
 FOLDER = "antenne"
 REST = "repos"
@@ -52,6 +49,8 @@ class RapportAntenne:
     n_unknown: int = 0
     n_voted_out: int = 0
     n_published: int = 0
+    n_waiting_artist: int = 0
+    n_dropped: int = 0
     n_references: int = 0
     n_references_no_cover: int = 0
     n_artist_doubles: int = 0
@@ -63,32 +62,21 @@ class RapportAntenne:
     n_expired: int = 0
     n_references_out: int = 0
     n_references_artist_full: int = 0
-    n_references_no_artist: int = 0
     n_total: int = 0
     skipped_references: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
-def _insert(conn: sqlite3.Connection, tid: int, provenance: str, m: Media, now: str) -> None:
-    if provenance == "repere":
-        categorie = "reperes"
-    else:
-        # Toute acquisition vient d'un candidat (radio/telechargement/telecharger.py) : pas de
-        # ligne, c'est un bug.
-        (source,) = conn.execute(
-            "SELECT source FROM candidats WHERE titre_id = ?", (tid,)
-        ).fetchone()
-        categorie = FAMILY[str(source)]
+def _insert(conn: sqlite3.Connection, tid: int, categorie: str, m: Media, now: str) -> None:
     with conn:
         conn.execute(
-            "INSERT INTO antenne VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (tid, provenance, categorie, m.id, m.song_id, m.path, now, now),
+            "INSERT INTO antenne VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tid, categorie, m.id, m.song_id, m.path, now, now),
         )
-        if provenance == "telecharge":
-            conn.execute(
-                "UPDATE telechargements SET status = 'publie', file = NULL WHERE titre_id = ?",
-                (tid,),
-            )
+        # Un dépôt publié n'a plus de fichier à lui : AzuraCast garde la copie d'antenne.
+        conn.execute(
+            "UPDATE titres SET file = NULL WHERE titre_id = ? AND provenance = 'depot'", (tid,)
+        )
 
 
 def realigner(conn: sqlite3.Connection, media: list[Media], rep: RapportAntenne) -> None:
@@ -105,7 +93,7 @@ def _upload(
     conn: sqlite3.Connection,
     station: MediaStore,
     tid: int,
-    provenance: str,
+    categorie: str,
     file: Path,
     now: str,
     rep: RapportAntenne,
@@ -113,10 +101,17 @@ def _upload(
     try:
         m = station.upload(f"{FOLDER}/{tid}.mp3", file.read_bytes())
     except AzuracastError as e:
-        rep.errors.append(f"dépôt {tid} : {e}")
+        rep.errors.append(f"envoi {tid} : {e}")
         return False
-    _insert(conn, tid, provenance, m, now)
+    _insert(conn, tid, categorie, m, now)
     return True
+
+
+def _forget_file(conn: sqlite3.Connection, tid: int, file: str) -> None:
+    """Efface l'audio d'un dépôt ; sa fiche reste dans son dossier, preuve de l'accord donné."""
+    Path(file).unlink(missing_ok=True)
+    with conn:
+        conn.execute("UPDATE titres SET file = NULL WHERE titre_id = ?", (tid,))
 
 
 def _remove(
@@ -135,7 +130,8 @@ def _remove(
 
 def retirer_refuses(conn: sqlite3.Connection, station: MediaStore, rep: RapportAntenne) -> None:
     """Un titre voté « non » sort de l'antenne (repères compris), sauf s'il est en cours ou en
-    file : il sortira à la passe suivante. Un fichier prêt voté « non » n'est jamais publié."""
+    file : il sortira à la passe suivante. Un dépôt en attente voté « non » n'est jamais publié :
+    son audio est effacé."""
     rows = conn.execute(
         """
         SELECT n.path, n.song_id FROM antenne n JOIN votes v USING (titre_id)
@@ -145,41 +141,85 @@ def retirer_refuses(conn: sqlite3.Connection, station: MediaStore, rep: RapportA
     if rows:
         busy = station.busy_song_ids()
         rep.n_voted_out += _remove(conn, station, [str(p) for p, s in rows if s not in busy], rep)
-    ready = conn.execute(
+    waiting = conn.execute(
         """
-        SELECT a.titre_id, a.file FROM telechargements a JOIN votes v USING (titre_id)
-        WHERE a.status = 'pret' AND v.vote = 'non'
+        SELECT t.titre_id, t.file FROM titres t JOIN votes v USING (titre_id)
+        WHERE t.provenance = 'depot' AND t.file IS NOT NULL AND v.vote = 'non'
         """
     ).fetchall()
-    for tid, file in ready:
-        with conn:
-            conn.execute(
-                "UPDATE telechargements SET status = 'echec', reason = 'voté non', file = NULL "
-                "WHERE titre_id = ?",
-                (tid,),
-            )
-        Path(file).unlink(missing_ok=True)
+    for tid, file in waiting:
+        _forget_file(conn, int(tid), str(file))
         rep.n_voted_out += 1
 
 
-def publier_prets(
-    conn: sqlite3.Connection, station: MediaStore, now: str, rep: RapportAntenne
+def _depot_tags(conn: sqlite3.Connection, tid: int, src: Path) -> Tags:
+    artist, title, album, isrc = conn.execute(
+        "SELECT a.name, t.title, t.album, t.isrc FROM titres t JOIN artistes a USING (artiste_id) "
+        "WHERE t.titre_id = ?",
+        (tid,),
+    ).fetchone()
+    return Tags(str(artist), str(title), str(album), cover_of(src), isrc)
+
+
+def publier_retenus(
+    conn: sqlite3.Connection, station: MediaStore, rsgain: Path, now: str, rep: RapportAntenne
 ) -> None:
+    """Publie les dépôts retenus par le modèle et jamais votés « non », un par artiste libre : un
+    artiste qui a déjà un titre à l'antenne attend que le précédent soit sorti (BBC 6 Music,
+    docs/recherches/2026-10-02-programmation.md §2). La copie d'antenne est préparée à part ;
+    l'audio du dépôt est effacé une fois envoyé."""
     rows = conn.execute(
         """
-        SELECT a.titre_id, a.file FROM telechargements a
+        SELECT t.titre_id, t.file, t.famille, t.artiste_id FROM titres t
+        JOIN notes s USING (titre_id)
         LEFT JOIN antenne n USING (titre_id)
-        WHERE a.status = 'pret' AND n.titre_id IS NULL ORDER BY a.titre_id
+        WHERE t.provenance = 'depot' AND t.file IS NOT NULL AND s.retenu = 1
+          AND n.titre_id IS NULL
+          AND t.titre_id NOT IN (SELECT titre_id FROM votes WHERE vote = 'non')
+        ORDER BY s.score DESC, t.titre_id
+        """
+    ).fetchall()
+    taken = {
+        int(r[0])
+        for r in conn.execute("SELECT t.artiste_id FROM antenne n JOIN titres t USING (titre_id)")
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for tid, file, famille, artist in rows:
+            if int(artist) in taken:
+                rep.n_waiting_artist += 1
+                continue
+            src = Path(str(file))
+            if not src.exists():
+                rep.errors.append(f"dépôt introuvable : {tid}")
+                continue
+            dest = Path(tmp) / f"{tid}.mp3"
+            try:
+                prepare(src, dest, probe(src).codec, _depot_tags(conn, int(tid), src), rsgain)
+            except ToolError as e:
+                rep.errors.append(f"dépôt {tid} : {e}")
+                continue
+            if _upload(conn, station, int(tid), str(famille), dest, now, rep):
+                taken.add(int(artist))
+                src.unlink(missing_ok=True)
+                rep.n_published += 1
+
+
+def effacer_non_retenus(conn: sqlite3.Connection, rep: RapportAntenne) -> None:
+    """Un dépôt noté et non retenu n'a pas sa place à l'antenne : son audio est effacé dès qu'il
+    n'attend plus de vote (la page de vote le fait écouter jusque-là)."""
+    rows = conn.execute(
+        """
+        SELECT t.titre_id, t.file FROM titres t JOIN notes s USING (titre_id)
+        WHERE t.provenance = 'depot' AND t.file IS NOT NULL AND s.retenu = 0
+          AND t.titre_id NOT IN (
+              SELECT b.titre_id FROM bulletins b LEFT JOIN votes v USING (titre_id)
+              WHERE v.titre_id IS NULL
+          )
         """
     ).fetchall()
     for tid, file in rows:
-        path = Path(file)
-        if not path.exists():
-            rep.errors.append(f"fichier prêt introuvable : {tid}")
-            continue
-        if _upload(conn, station, int(tid), "telecharge", path, now, rep):
-            path.unlink()
-            rep.n_published += 1
+        _forget_file(conn, int(tid), str(file))
+        rep.n_dropped += 1
 
 
 def _under(root: PurePosixPath, file: str) -> bool:
@@ -224,7 +264,7 @@ def un_par_artiste(
     suivante."""
     rows = conn.execute(
         """
-        SELECT n.titre_id, n.path, n.song_id, n.provenance, t.artiste_id FROM antenne n
+        SELECT n.titre_id, n.path, n.song_id, n.categorie, t.artiste_id FROM antenne n
         JOIN titres t USING (titre_id)
         LEFT JOIN notes s USING (titre_id)
         LEFT JOIN votes v ON v.titre_id = n.titre_id AND v.vote = 'oui'
@@ -235,18 +275,18 @@ def un_par_artiste(
     ).fetchall()
     kept: set[int] = set()
     out: list[tuple[int, str, str]] = []
-    for tid, path, song, provenance, artist in rows:
+    for tid, path, song, categorie, artist in rows:
         if artist not in kept:
             kept.add(int(artist))
         elif song not in busy:
-            out.append((int(tid), str(path), str(provenance)))
+            out.append((int(tid), str(path), str(categorie)))
     rep.n_artist_doubles = _remove(conn, station, [p for _, p, _ in out], rep)
     still = {int(r[0]) for r in conn.execute("SELECT titre_id FROM antenne")}
     with conn:
         conn.executemany(
             "INSERT INTO reperes_sortis VALUES (?, ?) "
             "ON CONFLICT (titre_id) DO UPDATE SET left_at = excluded.left_at",
-            [(t, now.isoformat()) for t, _, o in out if o == "repere" and t not in still],
+            [(t, now.isoformat()) for t, _, c in out if c == "reperes" and t not in still],
         )
 
 
@@ -379,22 +419,20 @@ def _retire_references(
 def _reference_pool(
     conn: sqlite3.Connection, cfg: AntenneConfig, now: datetime, root: PurePosixPath
 ) -> list[Any]:
-    """Les titres Plex appariés qui peuvent devenir repères : lisibles sous `root`, pas à
+    """Les titres de la bibliothèque qui peuvent devenir repères : lisibles sous `root`, pas à
     l'antenne, reposés depuis `repos_semaines` semaines, jamais votés « non »."""
     return [
         r
         for r in conn.execute(
             """
-            SELECT m.titre_id, t.artist, t.title, t.file, SUM(t.plays),
-                   tr.artiste_id
-            FROM rapprochements m JOIN bibliotheque t USING (plex_key)
-            LEFT JOIN titres tr ON tr.titre_id = m.titre_id
-            LEFT JOIN antenne n ON n.titre_id = m.titre_id
-            LEFT JOIN reperes_sortis o ON o.titre_id = m.titre_id
-            WHERE m.status = 'trouve' AND t.file IS NOT NULL AND n.titre_id IS NULL
+            SELECT t.titre_id, a.name, t.title, t.file, t.plays, t.artiste_id, t.album
+            FROM titres t JOIN artistes a USING (artiste_id)
+            LEFT JOIN antenne n USING (titre_id)
+            LEFT JOIN reperes_sortis o USING (titre_id)
+            WHERE t.provenance = 'bibliotheque' AND t.file IS NOT NULL AND n.titre_id IS NULL
               AND (o.left_at IS NULL OR o.left_at <= ?)
-              AND m.titre_id NOT IN (SELECT titre_id FROM votes WHERE vote = 'non')
-            GROUP BY m.titre_id ORDER BY m.titre_id
+              AND t.titre_id NOT IN (SELECT titre_id FROM votes WHERE vote = 'non')
+            ORDER BY t.titre_id
             """,
             (_weeks_ago(now, cfg.repos_semaines),),
         )
@@ -405,7 +443,6 @@ def _reference_pool(
 def tourner_reperes(
     conn: sqlite3.Connection,
     station: MediaStore,
-    deezer: DeezerClient,
     cfg: AntenneConfig,
     stock: int,
     root: PurePosixPath,
@@ -418,9 +455,9 @@ def tourner_reperes(
     """Les repères tournent aussi : chacun reste `sejour_semaines` semaines, puis cède sa place à un
     autre, tiré selon l'écoute parmi ceux qui ne sont pas passés depuis `repos_semaines` semaines.
     Au plus `stock / sejour_semaines` entrées par passe : le stock se remplit au rythme où il se
-    renouvelle. Un tirage dont l'artiste a déjà un titre à l'antenne, ou dont l'artiste est
-    inconnu, est écarté et compté. Le fichier Plex n'est que lu ; la copie préparée est déposée
-    puis effacée."""
+    renouvelle. Un tirage dont l'artiste a déjà un titre à l'antenne est écarté et compté. Le
+    fichier Plex n'est que lu : ses balises (album, ISRC) et sa pochette passent dans la copie
+    préparée, déposée puis effacée."""
     _retire_references(conn, station, cfg, busy, now, rep)
     on_air = conn.execute("SELECT COUNT(*) FROM antenne WHERE categorie = 'reperes'").fetchone()[0]
     need = min(stock - on_air, math.ceil(stock / cfg.sejour_semaines))
@@ -438,28 +475,21 @@ def tourner_reperes(
     with tempfile.TemporaryDirectory() as tmp:
         for i in picked:
             tid, artist, title, file = int(pool[i][0]), str(pool[i][1]), str(pool[i][2]), pool[i][3]
-            artist_id = pool[i][5]
-            if artist_id is None:
-                # Sans artiste connu, le plafond ne se vérifie pas : écarté, compté.
-                rep.n_references_no_artist += 1
-                continue
-            if int(artist_id) in taken:
+            artist_id, album = int(pool[i][5]), str(pool[i][6])
+            if artist_id in taken:
                 rep.n_references_artist_full += 1
                 continue
-            taken.add(int(artist_id))
+            taken.add(artist_id)
             dest = Path(tmp) / f"{tid}.mp3"
+            src = Path(str(file))
             try:
-                page = deezer.track_page(tid)
-                if page is None:
-                    rep.skipped_references.append(f"repère {tid} : disparu de Deezer")
-                    continue
-                p = probe(Path(file))
-                tags = tags_for(deezer, tid, artist, title, page)
-                prepare(Path(file), dest, p.codec, tags, rsgain)
-            except (ToolError, DeezerError) as e:
+                p = probe(src)
+                tags = Tags(artist, title, album, cover_of(src), isrc_of(read_tags(src)))
+                prepare(src, dest, p.codec, tags, rsgain)
+            except ToolError as e:
                 rep.skipped_references.append(f"repère {tid} : {e}")
                 continue
-            if _upload(conn, station, tid, "repere", dest, now.isoformat(), rep):
+            if _upload(conn, station, tid, "reperes", dest, now.isoformat(), rep):
                 rep.n_references += 1
                 if tags.cover is None:
                     rep.n_references_no_cover += 1
@@ -468,7 +498,6 @@ def tourner_reperes(
 def tenir_antenne(
     conn: sqlite3.Connection,
     station: MediaStore,
-    deezer: DeezerClient,
     cfg: AntenneConfig,
     grille: GrilleConfig,
     root: PurePosixPath,
@@ -480,15 +509,14 @@ def tenir_antenne(
     stamp = now.isoformat()
     realigner(conn, station.files(), rep)
     retirer_refuses(conn, station, rep)
-    publier_prets(conn, station, stamp, rep)
+    publier_retenus(conn, station, rsgain, stamp, rep)
+    effacer_non_retenus(conn, rep)
     busy = station.busy_song_ids()
     un_par_artiste(conn, station, busy, now, rep)
     finir_sejours(conn, station, cfg, busy, now, rep)
     perimer(conn, station, cfg, busy, now, rep)
     platoon(conn, station, cfg, grille.stock("fond"), busy, now, rep)
-    tourner_reperes(
-        conn, station, deezer, cfg, grille.stock("reperes"), root, rsgain, rng, busy, now, rep
-    )
+    tourner_reperes(conn, station, cfg, grille.stock("reperes"), root, rsgain, rng, busy, now, rep)
     rep.n_total = conn.execute(
         "SELECT COUNT(*) FROM antenne WHERE categorie != 'repos'"
     ).fetchone()[0]

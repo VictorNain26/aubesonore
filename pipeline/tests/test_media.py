@@ -3,51 +3,44 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from radio.socle import media
-from radio.socle.config import TelechargementConfig
 from radio.socle.media import (
     Cue,
-    Probe,
     Tags,
     ToolError,
+    cover_of,
     cue_from_frames,
     cue_of,
     cue_points,
+    isrc_of,
     prepare,
     probe,
+    read_tags,
 )
-from radio.telechargement.controle import check, fingerprint, similarity
 
-CFG = TelechargementConfig()
-TOOLS = all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "fpcalc", "rsgain"))
+TOOLS = all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "rsgain"))
 
 
-def test_similarity_finds_the_excerpt_at_its_offset() -> None:
-    rng = np.random.default_rng(0)
-    full = rng.integers(0, 2**32, size=400, dtype=np.uint64).astype(np.uint32)
-    excerpt = full[100:160].copy()
-    assert similarity(full, excerpt) == 1.0
-    other = rng.integers(0, 2**32, size=60, dtype=np.uint64).astype(np.uint32)
-    assert 0.4 < similarity(full, other) < 0.6
-    assert similarity(full[:20], excerpt) == 0.0  # l'extrait ne tient pas dans le fichier
-
-
-def test_check_reasons() -> None:
-    assert check(Probe("mp3", 200.0, 320), 201, CFG) is None
-    assert check(Probe("flac", 200.0, 900), 203, CFG) is None
-    assert check(Probe("mp3", 200.0, 320), 204, CFG) == "durée"
-    assert check(Probe("mp3", 200.0, 128), 200, CFG) == "débit"
-    assert check(Probe("aac", 200.0, 256), 200, CFG) == "format aac"
-    assert check(Probe("flac", 200.0, None), 200, CFG) is None
-    assert check(Probe("mp3", 200.0, None), 200, CFG) == "débit"
+@pytest.mark.parametrize(
+    ("tags", "isrc"),
+    [
+        ({"tsrc": "FRZ039800212"}, "FRZ039800212"),  # ID3
+        ({"isrc": "fr-z03-98-00212"}, "FRZ039800212"),  # Vorbis, avec tirets et en minuscules
+        ({"isrc": "FRZ0398"}, None),  # trop court
+        ({"isrc": "FRZ03980021?"}, None),
+        ({}, None),
+    ],
+)
+def test_the_isrc_is_read_from_either_tag_and_normalized(
+    tags: dict[str, str], isrc: str | None
+) -> None:
+    assert isrc_of(tags) == isrc
 
 
 def _melody(path: Path, seed: int) -> None:
-    """Une note tirée au hasard par quart de seconde : Chromaprint lit les hauteurs de notes, un
-    bruit stationnaire donnerait des empreintes presque identiques d'un tirage à l'autre."""
+    """Une note tirée au hasard par quart de seconde."""
     note = f"floor(12*(sin(floor(t*4)*{seed}7.13)*0.5+0.5))"
     subprocess.run(
         [
@@ -68,26 +61,15 @@ def _melody(path: Path, seed: int) -> None:
 
 
 RSGAIN = Path(str(shutil.which("rsgain")))
-needs_tools = pytest.mark.skipif(not TOOLS, reason="ffmpeg, fpcalc et rsgain requis")
+needs_tools = pytest.mark.skipif(not TOOLS, reason="ffmpeg et rsgain requis")
 
 
 @pytest.fixture(scope="module")
 def full(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Le fichier Soulseek : une mélodie de 60 s en FLAC, générée une fois pour le module."""
+    """Le fichier d'un dépôt : une mélodie de 60 s en FLAC, générée une fois pour le module."""
     path = tmp_path_factory.mktemp("source") / "full.flac"
     _melody(path, 1)
     return path
-
-
-@needs_tools
-def test_the_preview_identifies_its_own_file_only(full: Path, tmp_path: Path) -> None:
-    other, excerpt = tmp_path / "other.flac", tmp_path / "excerpt.mp3"
-    _melody(other, 2)
-    # L'extrait Deezer : 30 s prises au milieu du titre, en MP3.
-    _ffmpeg("-ss", "20", "-t", "30", "-i", str(full), str(excerpt))
-    preview = fingerprint(excerpt)
-    assert similarity(fingerprint(full), preview) >= CFG.seuil_identite
-    assert similarity(fingerprint(other), preview) < CFG.seuil_identite
 
 
 @needs_tools
@@ -97,27 +79,43 @@ def test_preparation_writes_a_tagged_mp3_with_its_cover(full: Path, tmp_path: Pa
     cover = tmp_path / "cover.jpg"
     _ffmpeg("-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1", str(cover))
     dest = tmp_path / "123.mp3"
-    tags_in = Tags("Artiste", "Titre", 123, "Album", cover.read_bytes(), "FRZ039800212")
+    tags_in = Tags("Artiste", "Titre", "Album", cover.read_bytes(), "FRZ039800212")
     prepare(full, dest, p.codec, tags_in, RSGAIN)
     tags = _tags(dest)
     assert probe(dest).codec == "mp3"
-    assert (tags["artist"], tags["title"], tags["album"], tags["comment"]) == (
-        "Artiste",
-        "Titre",
-        "Album",
-        "deezer:123",
-    )
+    assert (tags["artist"], tags["title"], tags["album"]) == ("Artiste", "Titre", "Album")
+    assert "comment" not in tags  # plus d'identifiant Deezer dans les fichiers d'antenne
     assert "REPLAYGAIN_TRACK_GAIN" in {k.upper() for k in tags}
     assert tags["TSRC"] == "FRZ039800212"
     assert cue_of(dest) == cue_points(full)  # points de coupe du fichier source
     assert _pictures(dest) == 1  # la pochette survit à rsgain
     assert sorted(f.name for f in tmp_path.iterdir() if f.name.startswith(".")) == []
 
+    # Les balises et la pochette d'un fichier source se relisent pour sa copie d'antenne.
+    assert isrc_of(read_tags(dest)) == "FRZ039800212"
+    assert read_tags(dest)["artist"] == "Artiste"
+    assert cover_of(dest) is not None
+    assert sorted(f.name for f in tmp_path.iterdir() if f.name.startswith(".")) == []
+
     # Un MP3 est copié sans réencodage, mais ses anciennes pochette et TSRC ne passent pas.
     bare = tmp_path / "124.mp3"
-    prepare(dest, bare, "mp3", Tags("Artiste", "Titre", 124, "", None), RSGAIN)
+    prepare(dest, bare, "mp3", Tags("Artiste", "Titre", "", None), RSGAIN)
     assert _pictures(bare) == 0
     assert "TSRC" not in _tags(bare)
+    assert cover_of(bare) is None
+
+    # Un repère se lit dans la bibliothèque Plex, qui peut être en lecture seule : la pochette se
+    # relit sans rien écrire à côté du fichier source.
+    shelf = tmp_path / "plex"
+    shelf.mkdir()
+    source = shelf / "repere.mp3"
+    source.write_bytes(dest.read_bytes())
+    shelf.chmod(0o555)
+    try:
+        assert cover_of(source) is not None
+        assert [f.name for f in shelf.iterdir()] == ["repere.mp3"]
+    finally:
+        shelf.chmod(0o755)
 
 
 def _ffmpeg(*args: str) -> None:
@@ -152,9 +150,8 @@ def test_mp3_bitrate_ignores_an_embedded_cover(tmp_path: Path) -> None:
         "3",
         str(covered),
     )
-    p = probe(covered)
-    assert p.kbps == 128
-    assert check(p, 10, CFG) == "débit"
+    # Débit du flux audio seul : une grande pochette ne fait pas passer un MP3 128 kbit/s.
+    assert probe(covered).kbps == 128
 
 
 @pytest.mark.skipif(not TOOLS, reason="ffmpeg requis")
@@ -162,7 +159,7 @@ def test_failed_preparation_leaves_no_temporary_file(tmp_path: Path) -> None:
     src = tmp_path / "src.flac"
     _melody(src, 1)
     with pytest.raises(ToolError):
-        prepare(src, tmp_path / "1.mp3", "flac", Tags("A", "T", 1, "", b"jpeg"), Path("/bin/false"))
+        prepare(src, tmp_path / "1.mp3", "flac", Tags("A", "T", "", b"jpeg"), Path("/bin/false"))
     assert sorted(f.name for f in tmp_path.iterdir()) == ["src.flac"]
 
 

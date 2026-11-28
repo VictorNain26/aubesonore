@@ -1,8 +1,8 @@
 """Modèle de goût : régression logistique sur l'empreinte audio (décision du 2026-09-30,
 docs/recherches/2026-09-30-modele-audio-seul.md).
 
-Chaque fournée de candidats est classée famille par famille (découvertes, nouveautés) ; les
-mieux notés de chaque famille sont retenus, en nombre fixé par la grille d'antenne
+Les dépôts en attente sont classés famille par famille (découvertes, nouveautés) ; les mieux
+notés de chaque famille sont retenus, en nombre fixé par la grille d'antenne
 (docs/recherches/2026-10-02-cycle-de-vie.md), et jamais sous le plancher de score de leur famille
 (décision du 2026-10-19 pour les nouveautés : `plancher_nouveautes`).
 Seuls les votes d'examen jugent : un nouveau modèle n'est mis en service que si son AUC d'examen
@@ -26,7 +26,6 @@ from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from radio.decouverte.familles import FAMILY
 from radio.empreintes.effnet import MODEL_TAG
 from radio.empreintes.table import TableEmpreintes, charger_empreintes
 from radio.gout.exemples import Dataset, build_labels, weights
@@ -68,7 +67,7 @@ def fit(table: TableEmpreintes, ds: Dataset, cfg: GoutConfig) -> Pipeline:
     return model.fit(
         table.audio[ds.rows],
         ds.labels,
-        logisticregression__sample_weight=weights(ds, cfg.poids_negatifs_faibles),
+        logisticregression__sample_weight=weights(ds, cfg.poids_fond),
     )
 
 
@@ -98,8 +97,10 @@ def en_service(conn: sqlite3.Connection, models_dir: Path) -> tuple[int, Pipelin
 
 
 @dataclass(frozen=True)
-class Fournee:
-    fournee_id: int
+class Attente:
+    """Les dépôts notés qui attendent l'antenne : combien, combien retenus, combien écartés par le
+    plancher alors qu'une place restait."""
+
     n: int
     retenu: int
     sous_plancher: int
@@ -113,59 +114,46 @@ def ecrire_notes(
     keep: Mapping[str, int],
     floor: Mapping[str, float],
 ) -> None:
-    """Note les candidats de chaque passe de découverte et retient, passe par passe et famille
-    par famille, les `keep[famille]` mieux notés : découvertes et nouveautés ne se disputent pas
-    la même coupure. Un titre noté sous `floor[famille]` n'est jamais retenu, même quota restant :
-    il ne réserve pas son artiste, et le premier de chaque artiste ainsi écarté alors que le quota
-    restait est marqué `sous_plancher`, pour le rapport. Un artiste n'entre qu'un titre par fournée,
+    """Note les dépôts en attente (fichier encore là : ni publiés ni effacés) et retient, famille
+    par famille, les `keep[famille]` mieux notés : découvertes et nouveautés ne se disputent pas la
+    même coupure. Un titre noté sous `floor[famille]` n'est jamais retenu, même quota restant : il
+    ne réserve pas son artiste, et le premier de chaque artiste ainsi écarté alors que le quota
+    restait est marqué `sous_plancher`, pour le rapport. Un artiste n'entre qu'un titre à la fois,
     toutes familles confondues : son mieux noté (Release Radar,
-    docs/recherches/2026-10-02-programmation.md §1). Un candidat entré depuis dans la
-    bibliothèque n'est plus une découverte."""
-    group_of = {
-        int(t): (int(run), FAMILY[str(source)])
-        for t, run, source in conn.execute("SELECT titre_id, fournee_id, source FROM candidats")
-    }
-    artist_of = {
-        int(t): int(a)
-        for t, a in conn.execute(
-            "SELECT titre_id, artiste_id FROM titres JOIN candidats USING (titre_id)"
+    docs/recherches/2026-10-02-programmation.md §1)."""
+    pending = {
+        int(t): (str(famille), int(artist))
+        for t, famille, artist in conn.execute(
+            "SELECT titre_id, famille, artiste_id FROM titres "
+            "WHERE provenance = 'depot' AND file IS NOT NULL"
         )
     }
     rows = np.array(
-        [
-            i
-            for i, (t, provenance) in enumerate(
-                zip(table.track_ids.tolist(), table.provenances, strict=True)
-            )
-            if t in group_of and provenance == "candidat"
-        ],
-        dtype=np.int64,
+        [i for i, t in enumerate(table.track_ids.tolist()) if t in pending], dtype=np.int64
     )
     scores = predict(model, table, rows)
-    groups = [group_of[int(table.track_ids[i])] for i in rows]
+    info = [pending[int(table.track_ids[i])] for i in rows]
     accepted = np.zeros(len(rows), dtype=bool)
     sous_plancher = np.zeros(len(rows), dtype=bool)
-    for run in {g[0] for g in groups}:
-        idx = np.flatnonzero([g[0] == run for g in groups])
-        left = dict(keep)
-        taken: set[int] = set()
-        below: set[int] = set()
-        marked = dict.fromkeys(left, 0)
-        for i in idx[np.argsort(-scores[idx], kind="stable")]:
-            family, artist = groups[i][1], artist_of[int(table.track_ids[rows[i]])]
-            if left[family] == 0 or artist in taken:
-                continue
-            if scores[i] < floor[family]:
-                # Compté une fois par artiste, et tant qu'une place restait : ce que la fournée
-                # aurait retenu sans plancher.
-                if artist not in below and marked[family] < left[family]:
-                    sous_plancher[i] = True
-                    marked[family] += 1
-                below.add(artist)
-                continue
-            accepted[i] = True
-            left[family] -= 1
-            taken.add(artist)
+    left = dict(keep)
+    taken: set[int] = set()
+    below: set[int] = set()
+    marked = dict.fromkeys(left, 0)
+    for i in np.argsort(-scores, kind="stable"):
+        family, artist = info[i]
+        if left[family] == 0 or artist in taken:
+            continue
+        if scores[i] < floor[family]:
+            # Compté une fois par artiste, et tant qu'une place restait : ce que l'attente aurait
+            # retenu sans plancher.
+            if artist not in below and marked[family] < left[family]:
+                sous_plancher[i] = True
+                marked[family] += 1
+            below.add(artist)
+            continue
+        accepted[i] = True
+        left[family] -= 1
+        taken.add(artist)
     with conn:
         conn.execute("DELETE FROM notes")
         conn.executemany(
@@ -177,38 +165,31 @@ def ecrire_notes(
         )
 
 
-def derniere_fournee(conn: sqlite3.Connection) -> Fournee | None:
-    row = conn.execute(
-        """
-        SELECT c.fournee_id, COUNT(*), SUM(s.retenu), SUM(s.sous_plancher)
-        FROM notes s JOIN candidats c USING (titre_id)
-        GROUP BY c.fournee_id ORDER BY c.fournee_id DESC LIMIT 1
-        """
-    ).fetchone()
-    return None if row is None else Fournee(int(row[0]), int(row[1]), int(row[2]), int(row[3]))
+def attente(conn: sqlite3.Connection) -> Attente | None:
+    row = conn.execute("SELECT COUNT(*), SUM(retenu), SUM(sous_plancher) FROM notes").fetchone()
+    return None if not row[0] else Attente(int(row[0]), int(row[1]), int(row[2]))
 
 
 def votes_count(conn: sqlite3.Connection) -> int:
     return int(conn.execute("SELECT COUNT(*) FROM votes WHERE vote != 'passer'").fetchone()[0])
 
 
-# Les types d'avant la migration 018 : l'empreinte les garde, pour rester comparable à celles
-# que les modèles entraînés avant elle ont enregistrées (un renommage ne vaut pas un vote).
-_TYPES_HACHES = {"examen": "exam", "lecon": "lesson"}
-
-
 def votes_digest(conn: sqlite3.Connection) -> str:
-    """Empreinte des votes qui comptent : un vote corrigé la change comme un vote de plus, alors
-    que leur nombre, lui, ne bouge pas."""
+    """Empreinte des exemples qui changent : les votes qui comptent (un vote corrigé la change
+    comme un vote de plus, alors que leur nombre ne bouge pas) et les dépôts mesurés, le fond."""
     rows = conn.execute(
         "SELECT titre_id, type, vote FROM votes WHERE vote != 'passer' ORDER BY titre_id"
     ).fetchall()
-    hashed = [(tid, _TYPES_HACHES[kind], vote) for tid, kind, vote in rows]
-    return hashlib.sha256(json.dumps(hashed).encode()).hexdigest()
+    depots = conn.execute(
+        "SELECT titre_id FROM titres JOIN empreintes USING (titre_id) "
+        "WHERE provenance = 'depot' AND status = 'ok' ORDER BY titre_id"
+    ).fetchall()
+    payload = [[tuple(r) for r in rows], [r[0] for r in depots]]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 def entraine_sur(conn: sqlite3.Connection) -> str | None:
-    """Empreinte des votes vus par le dernier entraînement (None avant qu'elle soit gardée)."""
+    """Empreinte des exemples vus par le dernier entraînement (None avant le premier)."""
     row = conn.execute("SELECT params FROM modeles ORDER BY modele_id DESC LIMIT 1").fetchone()
     return None if row is None else json.loads(row[0]).get("votes_digest")
 
@@ -219,7 +200,6 @@ class RapportGout:
     promoted: bool
     verdict: str
     counts: dict[str, int]
-    n_weak_excluded: int
     n_votes_unmeasured: int
     n_exam: int
     new_auc: float | None
@@ -253,7 +233,7 @@ def entrainer(conn: sqlite3.Connection, models_dir: Path, cfg: GoutConfig, now: 
     verdict = refusal or ("premier modèle" if current is None else "AUC d'examen au moins égale")
     params = {
         "c": cfg.c,
-        "poids_negatifs_faibles": cfg.poids_negatifs_faibles,
+        "poids_fond": cfg.poids_fond,
         "embedding": MODEL_TAG,
         "sklearn": sklearn.__version__,
         "votes": labels.n_votes,
@@ -280,7 +260,6 @@ def entrainer(conn: sqlite3.Connection, models_dir: Path, cfg: GoutConfig, now: 
         promoted=refusal is None,
         verdict=verdict,
         counts=labels.train.counts(),
-        n_weak_excluded=labels.n_weak_excluded,
         n_votes_unmeasured=labels.n_votes_unmeasured,
         n_exam=len(exam.rows),
         new_auc=new_auc,
@@ -289,41 +268,11 @@ def entrainer(conn: sqlite3.Connection, models_dir: Path, cfg: GoutConfig, now: 
 
 
 def renoter(conn: sqlite3.Connection, models_dir: Path, cfg: GoutConfig) -> int | None:
-    """Note les candidats avec le modèle en service ; renvoie son numéro, None s'il n'y en a pas."""
+    """Note les dépôts en attente avec le modèle en service ; renvoie son numéro, None s'il n'y
+    en a pas."""
     current = en_service(conn, models_dir)
     if current is None:
         return None
     modele_id, model = current
     ecrire_notes(conn, modele_id, model, charger_empreintes(conn), cfg.retenus, cfg.planchers)
     return modele_id
-
-
-@dataclass(frozen=True)
-class FavorisRetenus:
-    share: float
-    n: int
-    chance: float
-
-
-def favoris_retenus(conn: sqlite3.Connection, models_dir: Path) -> FavorisRetenus | None:
-    """Part des favoris Hype Machine mesurés que le modèle en service retiendrait, à la coupure
-    des découvertes de la dernière fournée ; le hasard en retiendrait `chance`, la part de ces
-    découvertes notées à la coupure ou au-dessus (et non la part retenue : la règle d'un titre
-    par artiste en écarte qui sont au-dessus). Une mesure de goût sur des centaines de titres que
-    Victor aime ; elle ne décide jamais d'une promotion."""
-    current = en_service(conn, models_dir)
-    row = conn.execute(
-        """
-        WITH latest AS (
-            SELECT s.score, s.retenu FROM notes s JOIN candidats c USING (titre_id)
-            WHERE c.source = 'voisin' AND c.fournee_id = (SELECT MAX(fournee_id) FROM candidats)
-        ), cut AS (SELECT MIN(score) AS score FROM latest WHERE retenu = 1)
-        SELECT cut.score, AVG(latest.score >= cut.score) FROM latest, cut
-        """
-    ).fetchone()
-    table = charger_empreintes(conn)
-    rows = np.array([i for i, o in enumerate(table.provenances) if o == "favori"], dtype=np.int64)
-    if current is None or row[0] is None or len(rows) == 0:
-        return None
-    scores = predict(current[1], table, rows)
-    return FavorisRetenus(float((scores >= float(row[0])).mean()), len(rows), float(row[1]))

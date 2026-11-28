@@ -15,28 +15,10 @@ from radio.antenne.publication import tenir_antenne
 from radio.socle.config import AntenneConfig, Creneau, GrilleConfig
 from radio.socle.media import Probe, Tags, ToolError
 from radio.sources.azuracast import AzuracastClient, AzuracastError, AzuracastUnavailable, Media
-from radio.sources.deezer import DeezerAlbum, DeezerError, DeezerTrack, TrackPage
 from tests.model_factory import NOW, add_vote, make_model_db, serve_scores
 
 ROOT = PurePosixPath("/media/plex/Musique")
 LATER = datetime(2026, 12, 1, tzinfo=UTC)
-
-
-class FakeDeezer:
-    def __init__(self, gone: frozenset[int] = frozenset(), no_cover: bool = False) -> None:
-        self.gone = gone
-        self.no_cover = no_cover
-
-    def track_page(self, tid: int) -> TrackPage | None:
-        if tid in self.gone:
-            return None
-        track = DeezerTrack(tid, "T", "T", 200, 1, 1, "A", True)
-        return TrackPage(track, "https://signed", DeezerAlbum(f"Album {tid}", "https://cover"))
-
-    def download(self, url: str) -> bytes:
-        if self.no_cover:
-            raise DeezerError("download HTTP 404")
-        return b"jpeg"
 
 
 class FakeStation:
@@ -81,32 +63,55 @@ class FakeStation:
         return self.busy
 
 
+Tagged = list[tuple[int, Tags]]
+
+
 @pytest.fixture
-def no_tools(monkeypatch: pytest.MonkeyPatch) -> list[Tags]:
-    tagged: list[Tags] = []
+def no_tools(monkeypatch: pytest.MonkeyPatch) -> Tagged:
+    """Ni ffmpeg ni rsgain : chaque préparation est notée (titre, balises) ; toute source a une
+    pochette et un ISRC."""
+    tagged: Tagged = []
 
     def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None:
-        tagged.append(tags)
+        tagged.append((int(dest.stem), tags))
         dest.write_bytes(b"mp3")
 
     monkeypatch.setattr(sync_mod, "probe", lambda p: Probe("flac", 200.0, 900))
     monkeypatch.setattr(sync_mod, "prepare", prepare)
+    monkeypatch.setattr(sync_mod, "cover_of", lambda p: b"jpeg")
+    monkeypatch.setattr(sync_mod, "read_tags", lambda p: {"tsrc": "FRZ039800212"})
     return tagged
 
 
-def _ready(conn: Any, tmp: Path, ids: list[int]) -> None:
-    for tid in ids:
-        f = tmp / f"{tid}.mp3"
-        f.write_bytes(b"audio")
-        conn.execute(
-            "INSERT INTO telechargements VALUES (?, 'pret', NULL, 1, ?, ?)", (tid, str(f), NOW)
-        )
+def _settle(conn: Any) -> None:
+    """Aucun fichier dans la base de démonstration : seuls les dépôts de `_pending` et la
+    bibliothèque de `_library_files` en ont un."""
+    conn.execute("UPDATE titres SET file = NULL")
     conn.commit()
 
 
+def _pending(conn: Any, root: Path, ids: list[int]) -> dict[int, Path]:
+    """Donne aux dépôts `ids` un vrai dossier : leur audio et la fiche de leur accord."""
+    files = {}
+    for tid in ids:
+        folder = root / f"d{tid}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "titre.flac").write_bytes(b"audio")
+        (folder / "fiche.json").write_text('{"licence": {"version": "1"}}')
+        conn.execute(
+            "UPDATE titres SET file = ? WHERE titre_id = ?", (str(folder / "titre.flac"), tid)
+        )
+        files[tid] = folder / "titre.flac"
+    conn.commit()
+    return files
+
+
 def _library_files(conn: Any) -> None:
-    conn.execute("UPDATE bibliotheque SET file = '/media/plex/Musique/' || plex_key || '.flac'")
-    conn.execute("UPDATE bibliotheque SET file = '/media/musique/x.flac' WHERE plex_key = 'p0-0'")
+    conn.execute(
+        "UPDATE titres SET file = '/media/plex/Musique/' || plex_key || '.flac' "
+        "WHERE provenance = 'bibliotheque'"
+    )
+    conn.execute("UPDATE titres SET file = '/media/musique/x.flac' WHERE plex_key = 'p0-0'")
     conn.commit()
 
 
@@ -126,13 +131,10 @@ def _grille(fond: int = 0, reperes: int = 0) -> GrilleConfig:
     )
 
 
-def _run(
-    conn: Any, station: FakeStation, deezer: Any = None, fond: int = 0, reperes: int = 0, **cfg: Any
-) -> Any:
+def _run(conn: Any, station: FakeStation, fond: int = 0, reperes: int = 0, **cfg: Any) -> Any:
     return tenir_antenne(
         conn,
         station,
-        deezer or FakeDeezer(),
         AntenneConfig(**cfg),
         _grille(fond, reperes),
         ROOT,
@@ -143,15 +145,14 @@ def _run(
 
 
 def _on_air(
-    conn: Any, rows: list[tuple[int, str, str]], since: datetime, folder: str = "antenne"
+    conn: Any, rows: list[tuple[int, str]], since: datetime, folder: str = "antenne"
 ) -> FakeStation:
-    """Inscrit des titres (id, origine, catégorie) entrés à `since`, et leurs fichiers."""
-    for tid, provenance, categorie in rows:
+    """Inscrit des titres (id, catégorie) entrés à `since`, et leurs fichiers."""
+    for tid, categorie in rows:
         conn.execute(
-            "INSERT INTO antenne VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO antenne VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 tid,
-                provenance,
                 categorie,
                 tid,
                 f"s{tid}",
@@ -161,7 +162,7 @@ def _on_air(
             ),
         )
     conn.commit()
-    return FakeStation([Media(t, f"s{t}", f"{folder}/{t}.mp3") for t, _, _ in rows])
+    return FakeStation([Media(t, f"s{t}", f"{folder}/{t}.mp3") for t, _ in rows])
 
 
 def _categories(conn: Any) -> dict[int, tuple[str, str]]:
@@ -171,12 +172,13 @@ def _categories(conn: Any) -> dict[int, tuple[str, str]]:
     }
 
 
-def test_publish_ready_files_and_references(tmp_path: Path, no_tools: list[Tags]) -> None:
+def test_publish_retained_depots_and_references(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    _settle(conn)
     _library_files(conn)
-    ready = [200000 + 100 * a for a in range(8)]
-    _ready(conn, tmp_path, ready)
+    retained = [200000 + 100 * a for a in range(8)]
+    files = _pending(conn, tmp_path / "depots", retained)
     station = FakeStation([Media(1, "old", "ancien.mp3")])
 
     # Stock de 12 repères, rempli au rythme où il se renouvelle : 12 / 6 semaines = 2.
@@ -184,23 +186,35 @@ def test_publish_ready_files_and_references(tmp_path: Path, no_tools: list[Tags]
 
     assert (rep.n_published, rep.n_references, rep.errors) == (8, 2, [])
     assert rep.n_total == 10
-    assert not any((tmp_path / f"{t}.mp3").exists() for t in ready)  # effacés après dépôt
+    # L'audio d'un dépôt publié est effacé ; sa fiche, preuve de l'accord, reste.
+    assert not any(f.exists() for f in files.values())
+    assert all((f.parent / "fiche.json").exists() for f in files.values())
+    file_of = dict(conn.execute("SELECT titre_id, file FROM titres WHERE provenance = 'depot'"))
+    assert all(file_of[t] is None for t in retained)
     cats = dict(conn.execute("SELECT categorie, COUNT(*) FROM antenne GROUP BY 1").fetchall())
     assert cats == {"decouvertes": 8, "reperes": 2}
-    refs = [r[0] for r in conn.execute("SELECT titre_id FROM antenne WHERE provenance = 'repere'")]
+    refs = [r[0] for r in conn.execute("SELECT titre_id FROM antenne WHERE categorie = 'reperes'")]
     assert 100000 not in refs  # fichier hors de la racine Plex : jamais lu
-    assert sorted(t.deezer_id for t in no_tools) == sorted(refs)
-    assert all(t.album == f"Album {t.deezer_id}" and t.cover == b"jpeg" for t in no_tools)
+    tags = dict(no_tools)
+    assert sorted(tags) == sorted(retained + refs)
+    # Un dépôt garde son artiste et son titre ; un repère prend ceux de la bibliothèque, et
+    # l'ISRC et la pochette de son fichier Plex.
+    assert (tags[200000].artist, tags[200000].title, tags[200000].cover) == (
+        "Art 2000",
+        "Titre 0",
+        b"jpeg",
+    )
+    assert all(tags[t].isrc == "FRZ039800212" and tags[t].cover == b"jpeg" for t in refs)
+    assert all(tags[t].artist.startswith("Lib ") for t in refs)
     assert all(m.path.startswith("antenne/") for m in station.media[1:])
 
 
-def test_a_reference_never_gives_an_artist_a_second_title(
-    tmp_path: Path, no_tools: list[Tags]
-) -> None:
+def test_a_reference_never_gives_an_artist_a_second_title(tmp_path: Path, no_tools: Tagged) -> None:
     # Breaks if a reference is drawn for an artist who already has a title on air.
     conn = make_model_db(tmp_path)
+    _settle(conn)
     _library_files(conn)
-    one_each = [(100000 + 10 * a, "telecharge", "fond") for a in range(12)]
+    one_each = [(100000 + 10 * a, "fond") for a in range(12)]
     station = _on_air(conn, one_each, LATER)
 
     rep = _run(conn, station, fond=12, reperes=12)
@@ -209,14 +223,12 @@ def test_a_reference_never_gives_an_artist_a_second_title(
     assert no_tools == []
 
 
-def test_a_fresh_pick_enters_as_a_fresh_pick(tmp_path: Path, no_tools: None) -> None:
+def test_a_depot_enters_in_its_family(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    conn.execute(
-        "UPDATE candidats SET source = 'hypem', seed_artist_id = NULL, "
-        "neighbour_artist_id = NULL, detail = 'Blog' WHERE titre_id = 200600"
-    )
-    _ready(conn, tmp_path, [200600, 200700])
+    _settle(conn)
+    conn.execute("UPDATE titres SET famille = 'nouveautes' WHERE titre_id = 200600")
+    _pending(conn, tmp_path / "depots", [200600, 200700])
     _run(conn, FakeStation())
     assert {t: c for t, (c, _) in _categories(conn).items()} == {
         200600: "nouveautes",
@@ -224,9 +236,48 @@ def test_a_fresh_pick_enters_as_a_fresh_pick(tmp_path: Path, no_tools: None) -> 
     }
 
 
-def test_reconcile_forgets_missing_and_counts_unknown(tmp_path: Path, no_tools: None) -> None:
+def test_a_retained_depot_waits_while_its_artist_is_on_air(
+    tmp_path: Path, no_tools: Tagged
+) -> None:
     conn = make_model_db(tmp_path)
-    _on_air(conn, [(5, "telecharge", "decouvertes")], LATER)
+    serve_scores(conn)
+    _settle(conn)
+    station = _on_air(conn, [(200001, "fond")], LATER)
+    files = _pending(conn, tmp_path / "depots", [200000, 200100])
+    rep = _run(conn, station, fond=5)
+    assert (rep.n_published, rep.n_waiting_artist) == (1, 1)
+    assert files[200000].exists() and not files[200100].exists()  # il attend, son audio aussi
+
+
+def test_a_non_retained_depot_is_deleted_once_no_ballot_waits_for_it(
+    tmp_path: Path, no_tools: Tagged
+) -> None:
+    conn = make_model_db(tmp_path)
+    serve_scores(conn)
+    _settle(conn)
+    files = _pending(conn, tmp_path / "depots", [300000, 300100])
+    conn.execute("INSERT INTO tirages VALUES (1, ?, 1)", (NOW,))
+    conn.execute("INSERT INTO bulletins VALUES (300000, 1, 'examen', 0, 0)")
+    conn.commit()
+
+    rep = _run(conn, FakeStation())
+
+    # 300100 n'est pas retenu et n'attend aucun vote : effacé. 300000 attend encore son vote.
+    assert (rep.n_published, rep.n_dropped) == (0, 1)
+    assert files[300000].exists() and not files[300100].exists()
+    assert (files[300100].parent / "fiche.json").exists()
+    file_of = dict(conn.execute("SELECT titre_id, file FROM titres WHERE titre_id >= 300000"))
+    assert file_of[300100] is None and file_of[300000] == str(files[300000])
+
+    add_vote(conn, 300000, "examen", "oui")
+    rep = _run(conn, FakeStation())
+    assert rep.n_dropped == 1 and not files[300000].exists()
+
+
+def test_reconcile_forgets_missing_and_counts_unknown(tmp_path: Path, no_tools: Tagged) -> None:
+    conn = make_model_db(tmp_path)
+    _settle(conn)
+    _on_air(conn, [(5, "decouvertes")], LATER)
     station = FakeStation([Media(2, "u", "antenne/9.mp3"), Media(3, "v", "repos/8.mp3")])
     rep = _run(conn, station)
     assert (rep.n_forgotten, rep.n_unknown, rep.n_total) == (1, 2, 0)
@@ -234,15 +285,14 @@ def test_reconcile_forgets_missing_and_counts_unknown(tmp_path: Path, no_tools: 
 
 
 def test_after_its_first_stay_the_best_rests_and_the_rest_leaves(
-    tmp_path: Path, no_tools: None
+    tmp_path: Path, no_tools: Tagged
 ) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    _settle(conn)
     best = [int(r[0]) for r in conn.execute("SELECT titre_id FROM notes ORDER BY -score")]
     ids = best[:10]
-    station = _on_air(
-        conn, [(t, "telecharge", "decouvertes") for t in ids], LATER - timedelta(weeks=7)
-    )
+    station = _on_air(conn, [(t, "decouvertes") for t in ids], LATER - timedelta(weeks=7))
     add_vote(conn, ids[9], "examen", "oui")  # la moins bien notée, mais aimée
     station.busy = {f"s{ids[5]}"}
 
@@ -258,17 +308,16 @@ def test_after_its_first_stay_the_best_rests_and_the_rest_leaves(
     assert rep.n_total == 1  # le repos est hors antenne
 
 
-def test_a_promotion_never_gives_an_artist_a_second_title(tmp_path: Path, no_tools: None) -> None:
+def test_a_promotion_never_gives_an_artist_a_second_title(tmp_path: Path, no_tools: Tagged) -> None:
     # Breaks if the end of the first stay promotes a title whose artist still has another one on
     # air (here a title in play, which the dedup leaves for the next pass).
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    station = _on_air(conn, [(200001, "telecharge", "fond")], LATER)
+    _settle(conn)
+    station = _on_air(conn, [(200001, "fond")], LATER)
     station.busy = {"s200001"}
     cohort = [200003, 200103, 200203, 200303]
-    old = _on_air(
-        conn, [(t, "telecharge", "decouvertes") for t in cohort], LATER - timedelta(weeks=7)
-    )
+    old = _on_air(conn, [(t, "decouvertes") for t in cohort], LATER - timedelta(weeks=7))
     station.media += old.media
 
     rep = _run(conn, station, part_promue=0.5)
@@ -283,22 +332,23 @@ def test_a_promotion_never_gives_an_artist_a_second_title(tmp_path: Path, no_too
 
 
 def test_an_artist_keeps_one_title_the_liked_then_in_rotation_then_best_scored(
-    tmp_path: Path, no_tools: None
+    tmp_path: Path, no_tools: Tagged
 ) -> None:
     # Breaks if an artist keeps more than one title on air, or keeps the wrong one.
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    _settle(conn)
     rows = [
-        (200000, "telecharge", "fond"),
-        (200001, "telecharge", "decouvertes"),
-        (200002, "telecharge", "decouvertes"),
-        (200100, "telecharge", "fond"),
-        (200101, "telecharge", "decouvertes"),
-        (200102, "telecharge", "decouvertes"),
-        (200200, "telecharge", "decouvertes"),
-        (200201, "telecharge", "fond"),
-        (100000, "repere", "reperes"),
-        (100001, "repere", "reperes"),
+        (200000, "fond"),
+        (200001, "decouvertes"),
+        (200002, "decouvertes"),
+        (200100, "fond"),
+        (200101, "decouvertes"),
+        (200102, "decouvertes"),
+        (200200, "decouvertes"),
+        (200201, "fond"),
+        (100000, "reperes"),
+        (100001, "reperes"),
     ]
     station = _on_air(conn, rows, LATER)
     add_vote(conn, 200000, "examen", "oui")
@@ -326,29 +376,25 @@ def test_an_artist_keeps_one_title_the_liked_then_in_rotation_then_best_scored(
     assert left == [100001]  # un repère sorti n'est pas retiré avant son repos
 
 
-def test_a_young_title_stays_whatever_its_score(tmp_path: Path, no_tools: None) -> None:
+def test_a_young_title_stays_whatever_its_score(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    _settle(conn)
     worst = [int(r[0]) for r in conn.execute("SELECT titre_id FROM notes ORDER BY score")]
-    station = _on_air(
-        conn, [(t, "telecharge", "decouvertes") for t in worst[:3]], LATER - timedelta(weeks=5)
-    )
+    station = _on_air(conn, [(t, "decouvertes") for t in worst[:3]], LATER - timedelta(weeks=5))
     rep = _run(conn, station)
     assert (rep.n_promoted, rep.n_ended, rep.n_total) == (0, 0, 3)
 
 
 def test_platooning_rests_the_tired_and_brings_back_the_longest_rested(
-    tmp_path: Path, no_tools: None
+    tmp_path: Path, no_tools: Tagged
 ) -> None:
     conn = make_model_db(tmp_path)
-    tired = _on_air(
-        conn,
-        [(200000, "telecharge", "fond"), (200300, "telecharge", "fond")],
-        LATER - timedelta(weeks=7),
-    )
+    _settle(conn)
+    tired = _on_air(conn, [(200000, "fond"), (200300, "fond")], LATER - timedelta(weeks=7))
     rested = _on_air(
         conn,
-        [(200100, "telecharge", "repos"), (200400, "telecharge", "repos")],
+        [(200100, "repos"), (200400, "repos")],
         LATER - timedelta(weeks=13),
         folder="repos",
     )
@@ -356,7 +402,7 @@ def test_platooning_rests_the_tired_and_brings_back_the_longest_rested(
         "UPDATE antenne SET since = ? WHERE titre_id = 200400",
         ((LATER - timedelta(weeks=20)).isoformat(),),
     )
-    resting = _on_air(conn, [(200200, "telecharge", "repos")], LATER - timedelta(weeks=5), "repos")
+    resting = _on_air(conn, [(200200, "repos")], LATER - timedelta(weeks=5), "repos")
     station = FakeStation(tired.media + rested.media + resting.media)
 
     rep = _run(conn, station, fond=1)
@@ -370,10 +416,11 @@ def test_platooning_rests_the_tired_and_brings_back_the_longest_rested(
 
 
 def test_a_recurrent_expires_eighteen_months_after_its_first_play(
-    tmp_path: Path, no_tools: None
+    tmp_path: Path, no_tools: Tagged
 ) -> None:
     conn = make_model_db(tmp_path)
-    station = _on_air(conn, [(200000, "telecharge", "fond")], LATER - timedelta(weeks=2))
+    _settle(conn)
+    station = _on_air(conn, [(200000, "fond")], LATER - timedelta(weeks=2))
     conn.execute(
         "UPDATE antenne SET published_at = ?", ((LATER - timedelta(weeks=79)).isoformat(),)
     )
@@ -382,27 +429,30 @@ def test_a_recurrent_expires_eighteen_months_after_its_first_play(
     assert rep.n_expired == 1 and station.deleted == ["antenne/200000.mp3"]
 
 
-def test_references_rotate_and_rest_before_coming_back(
-    tmp_path: Path, no_tools: list[Tags]
-) -> None:
+def test_references_rotate_and_rest_before_coming_back(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
+    _settle(conn)
     _library_files(conn)
-    conn.execute("UPDATE bibliotheque SET file = NULL WHERE plex_key NOT IN ('p1-0', 'p1-1')")
-    station = _on_air(conn, [(100010, "repere", "reperes")], LATER - timedelta(weeks=7))
+    conn.execute(
+        "UPDATE titres SET file = NULL WHERE provenance = 'bibliotheque' "
+        "AND plex_key NOT IN ('p1-0', 'p1-1')"
+    )
+    station = _on_air(conn, [(100010, "reperes")], LATER - timedelta(weeks=7))
 
     rep = _run(conn, station, reperes=6)
 
     # Le repère fatigué sort ; seul l'autre titre lisible peut entrer, l'ancien se repose.
     assert rep.n_references_out == 1 and station.deleted == ["antenne/100010.mp3"]
-    assert [t.deezer_id for t in no_tools] == [100011]
+    assert [t for t, _ in no_tools] == [100011]
     left = conn.execute("SELECT titre_id FROM reperes_sortis").fetchall()
     assert [r[0] for r in left] == [100010]
 
 
-def test_a_reference_is_read_only_under_the_plex_root(tmp_path: Path, no_tools: list[Tags]) -> None:
+def test_a_reference_is_read_only_under_the_plex_root(tmp_path: Path, no_tools: Tagged) -> None:
     # Breaks if a library path outside the Plex root, relative, or climbing out with `..` is read.
     conn = make_model_db(tmp_path)
-    conn.execute("UPDATE bibliotheque SET file = NULL")
+    _settle(conn)
+    conn.execute("UPDATE titres SET file = NULL WHERE provenance = 'bibliotheque'")
     files = {
         "p1-0": "/media/plex/Musique/p1-0.flac",
         "p2-0": "/media/musique/p2-0.flac",
@@ -410,35 +460,38 @@ def test_a_reference_is_read_only_under_the_plex_root(tmp_path: Path, no_tools: 
         "p4-0": "/media/plex/Musique/../../../etc/p4-0.flac",
     }
     conn.executemany(
-        "UPDATE bibliotheque SET file = ? WHERE plex_key = ?", [(f, k) for k, f in files.items()]
+        "UPDATE titres SET file = ? WHERE plex_key = ?", [(f, k) for k, f in files.items()]
     )
     conn.commit()
 
     # Room for 8 references, one artist each: only the path guard can leave three out.
     rep = _run(conn, FakeStation(), reperes=48)
 
-    assert [t.deezer_id for t in no_tools] == [100010]
+    assert [t for t, _ in no_tools] == [100010]
     assert rep.n_references == 1
 
 
-def test_upload_refusal_is_reported_and_file_kept(tmp_path: Path, no_tools: None) -> None:
+def test_upload_refusal_is_reported_and_file_kept(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
-    _ready(conn, tmp_path, [200000])
+    serve_scores(conn)
+    _settle(conn)
+    files = _pending(conn, tmp_path / "depots", [200000])
     rep = _run(conn, FakeStation(refuse={"antenne/200000.mp3"}))
-    assert rep.errors == ["dépôt 200000 : HTTP 413"]
-    assert (tmp_path / "200000.mp3").exists()
+    assert rep.errors == ["envoi 200000 : HTTP 413"]
+    assert files[200000].exists()
+    assert conn.execute("SELECT file FROM titres WHERE titre_id = 200000").fetchone()[0] is not None
 
 
-def test_a_discovery_removed_from_antenna_is_never_republished(
-    tmp_path: Path, no_tools: None
+def test_a_depot_removed_from_antenna_is_never_republished(
+    tmp_path: Path, no_tools: Tagged
 ) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
-    _ready(conn, tmp_path, [200000])
+    _settle(conn)
+    _pending(conn, tmp_path / "depots", [200000])
     station = FakeStation()
     assert _run(conn, station).n_published == 1
-    status = conn.execute("SELECT status, file FROM telechargements").fetchone()
-    assert tuple(status) == ("publie", None)
+    assert conn.execute("SELECT file FROM titres WHERE titre_id = 200000").fetchone()[0] is None
 
     station.media = []  # retiré dans l'interface d'AzuraCast, ou sorti en fin de séjour
     rep = _run(conn, station)
@@ -446,18 +499,22 @@ def test_a_discovery_removed_from_antenna_is_never_republished(
     assert station.media == []
 
 
-def test_voted_no_leaves_the_antenna_unless_busy(tmp_path: Path, no_tools: list[Tags]) -> None:
+def test_voted_no_leaves_the_antenna_unless_busy(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    _settle(conn)
     _library_files(conn)
-    rows = [(200000, "telecharge", "decouvertes"), (200001, "telecharge", "decouvertes")]
-    rows += [(200002, "telecharge", "decouvertes"), (100010, "repere", "reperes")]
+    rows = [(200000, "decouvertes"), (200001, "decouvertes")]
+    rows += [(200002, "decouvertes"), (100010, "reperes")]
     station = _on_air(conn, rows, LATER)
     for tid in (200000, 200001, 100010):
         add_vote(conn, tid, "examen", "non")
     station.busy = {"s200001"}
     # Seuls deux titres de la bibliothèque sont lisibles, dont le repère voté « non ».
-    conn.execute("UPDATE bibliotheque SET file = NULL WHERE plex_key NOT IN ('p1-0', 'p1-1')")
+    conn.execute(
+        "UPDATE titres SET file = NULL WHERE provenance = 'bibliotheque' "
+        "AND plex_key NOT IN ('p1-0', 'p1-1')"
+    )
     conn.commit()
 
     rep = _run(conn, station, reperes=1)
@@ -466,22 +523,23 @@ def test_voted_no_leaves_the_antenna_unless_busy(tmp_path: Path, no_tools: list[
     assert rep.n_voted_out == 2
     on_air = {r[0] for r in conn.execute("SELECT titre_id FROM antenne")}
     assert {200001, 200002} <= on_air and not on_air & {200000, 100010}
-    assert [t.deezer_id for t in no_tools] == [100011]  # le repère voté « non » n'est pas repris
+    assert [t for t, _ in no_tools] == [100011]  # le repère voté « non » n'est pas repris
 
     station.busy = set()
     assert _run(conn, station).n_voted_out == 1  # le titre en cours sort à la passe suivante
 
 
-def test_a_ready_file_voted_no_is_never_published(tmp_path: Path, no_tools: None) -> None:
+def test_a_waiting_depot_voted_no_is_never_published(tmp_path: Path, no_tools: Tagged) -> None:
     conn = make_model_db(tmp_path)
-    _ready(conn, tmp_path, [200000])
+    serve_scores(conn)
+    _settle(conn)
+    files = _pending(conn, tmp_path / "depots", [200000])
     add_vote(conn, 200000, "lecon", "non")
     station = FakeStation()
     rep = _run(conn, station)
     assert (rep.n_voted_out, rep.n_published, rep.errors) == (1, 0, [])
-    assert station.media == [] and not (tmp_path / "200000.mp3").exists()
-    row = conn.execute("SELECT status, reason FROM telechargements").fetchone()
-    assert tuple(row) == ("echec", "voté non")
+    assert station.media == [] and not files[200000].exists()
+    assert conn.execute("SELECT file FROM titres WHERE titre_id = 200000").fetchone()[0] is None
 
 
 def test_a_failed_reference_is_skipped_without_failing_the_pass(
@@ -489,16 +547,19 @@ def test_a_failed_reference_is_skipped_without_failing_the_pass(
 ) -> None:
     conn = make_model_db(tmp_path)
     serve_scores(conn)
+    _settle(conn)
     _library_files(conn)
 
     def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None:
-        if tags.deezer_id % 2:
+        if int(dest.stem) % 2:
             raise ToolError("ffmpeg : code 1")
         dest.write_bytes(b"mp3")
 
     monkeypatch.setattr(sync_mod, "probe", lambda p: Probe("flac", 200.0, None))
     monkeypatch.setattr(sync_mod, "prepare", prepare)
-    rep = _run(conn, FakeStation(), FakeDeezer(), reperes=48)
+    monkeypatch.setattr(sync_mod, "cover_of", lambda p: None)
+    monkeypatch.setattr(sync_mod, "read_tags", lambda p: {})
+    rep = _run(conn, FakeStation(), reperes=48)
 
     assert rep.errors == []
     # 8 tirages : chacun entre, échoue, ou trouve son artiste déjà à l'antenne.
@@ -508,16 +569,17 @@ def test_a_failed_reference_is_skipped_without_failing_the_pass(
     assert all(s.endswith("ffmpeg : code 1") for s in rep.skipped_references)
 
 
-def test_reference_gone_from_deezer_or_without_cover(tmp_path: Path, no_tools: list[Tags]) -> None:
+def test_a_reference_without_cover_is_counted(
+    tmp_path: Path, no_tools: Tagged, monkeypatch: pytest.MonkeyPatch
+) -> None:
     conn = make_model_db(tmp_path)
-    serve_scores(conn)
+    _settle(conn)
     _library_files(conn)
-    pool = [int(r[0]) for r in conn.execute("SELECT titre_id FROM rapprochements")]
-    rep = _run(conn, FakeStation(), FakeDeezer(frozenset(pool[:20]), no_cover=True), reperes=24)
-    assert rep.errors == []
+    monkeypatch.setattr(sync_mod, "cover_of", lambda p: None)
+    rep = _run(conn, FakeStation(), reperes=24)
+    assert rep.errors == [] and rep.n_references > 0
     assert rep.n_references == rep.n_references_no_cover
-    assert all(t.cover is None and t.album.startswith("Album") for t in no_tools)
-    assert all(s.endswith("disparu de Deezer") for s in rep.skipped_references)
+    assert all(t.cover is None for _, t in no_tools)
 
 
 API = "http://127.0.0.1:8080/api/station/1"

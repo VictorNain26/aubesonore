@@ -1,58 +1,15 @@
 # Réglages éditoriaux AubeSonore — validés au chargement (radio/socle/config.py).
 
-[bibliotheque]
-# Écart maximal de durée (secondes) entre le titre Plex et le titre Deezer rapproché.
-ecart_duree_s = 3
-
-[decouverte]
-# Artistes de la bibliothèque tirés comme graines à chaque passe de découverte.
-graines_par_fournee = 15
-# Une graine n'est pas retirée avant ce délai (jours) après une passe réussie.
-repos_graine_jours = 30
-# Titres lus par voisin (Deezer artist/{id}/top), et par artiste négatif.
-titres_par_voisin = 10
-# Similaires demandés à Last.fm pour chaque artiste.
-similaires_lastfm = 100
-
-[nouveautes]
-# Titres récents choisis par des humains, ajoutés à la fournée de la semaine et jugés par le modèle.
-# Hype Machine : pages du classement « lastweek » des blogs (API v2 non documentée, cf. conception §3).
-# Le classement tient en 3 pages (50 titres) ; la page 4 répond 404 (mesuré le 2026-10-02).
-pages_hypem = 3
-# Titres les plus écoutés retenus par album des sélections éditoriales Deezer.
-titres_par_album = 3
-# Compte Hype Machine dont les favoris publics ne sont plus des découvertes (conception §3.2).
-compte_favoris_hypem = "GhostRAvage"
-
-[nouveautes.deezer_editorial]
-# Genres Deezer (/editorial) dont la sélection d'albums est lue ; nom = libellé du rapport.
-# Mesure du 2026-10-02 sur 22 genres (docs/recherches/2026-10-02-cycle-de-vie.md §9) : les genres
-# où le modèle trouve la couleur de Victor, plus ceux qu'il aime (pop, rap, R&B, asiatique,
-# soul) à l'essai ; le modèle trie titre par titre, les votes d'examen jugent chaque genre.
-alternative = 85
-electro = 106
-dance = 113
-jazz = 129
-classique = 98
-rock = 152
-folk = 466
-blues = 153
-bresilienne = 75
-pop = 132
-rap = 116
-rnb = 165
-asiatique = 16
-soul_funk = 169
-
 [gout]
-# Régression logistique sur l'empreinte audio. C, poids des négatifs faibles : fixés le
-# 2026-09-30 par validation croisée groupée par artiste sur les 159 votes du banc
-# (docs/recherches/2026-09-30-modele-audio-seul.md).
+# Régression logistique sur l'empreinte audio. C fixé le 2026-09-30 par validation croisée groupée
+# par artiste sur les 159 votes du banc (docs/recherches/2026-09-30-modele-audio-seul.md).
 c = 0.1
-poids_negatifs_faibles = 0.1
-# Titres retenus par fournée et par famille, les mieux notés d'abord : ~70 entrées par semaine et
-# par famille tiennent la grille d'antenne (docs/recherches/2026-10-02-cycle-de-vie.md §3), plus
-# ~12 % d'échecs d'acquisition.
+# Poids du fond, les dépôts sans vote, négatifs faibles contre lesquels la bibliothèque se détache
+# (celui des négatifs faibles Deezer jusqu'au 2026-11-28).
+poids_fond = 0.1
+# Dépôts retenus au plus par famille parmi ceux en attente, les mieux notés d'abord : ~70 entrées
+# par semaine et par famille tiennent la grille d'antenne (docs/recherches/2026-10-02-cycle-de-vie.md
+# §3) ; avec moins de dépôts, chaque titre reste plus longtemps et les repères comblent la grille.
 retenus_decouvertes = 80
 retenus_nouveautes = 80
 # Plancher de note des nouveautés : au plus retenus_nouveautes, jamais en dessous
@@ -62,23 +19,15 @@ plancher_nouveautes = 0.6
 # Nombre de derniers votes d'examen qui jugent le modèle.
 fenetre_examen = 60
 
-[telechargement]
-# Titres retenus tentés au plus par passe (les deux familles de la dernière fournée), et
-# tentatives par titre avant abandon.
-max_par_passe = 160
-tentatives_max = 3
-# Débit moyen minimal d'un MP3 (kbit/s) : un V0 tourne autour de 220-260.
+[depots]
+# Contrôle d'un dépôt avant son accueil (radio/depots/accueil.py). Débit moyen minimal d'un MP3
+# (kbit/s) : un V0 tourne autour de 220-260 ; un FLAC ou un WAV n'a pas de seuil.
 debit_mp3_min_kbps = 200
-# Part de bits Chromaprint identiques entre le fichier et l'extrait Deezer
-# (docs/recherches/2026-09-30-acquisition-publication-observabilite.md §2).
-seuil_identite = 0.70
-# Rythme des recherches Soulseek : le serveur bannit 30 min en cas de rafale.
-recherches_par_fenetre = 10
-fenetre_recherches_s = 220
-# Sous ce taux de fichiers prêts, la passe échoue ; le taux n'est jugé qu'à partir
-# de tentatives_min_pour_taux tentatives.
-taux_reussite_min = 0.2
-tentatives_min_pour_taux = 20
+# Durée acceptée, en secondes.
+duree_min_s = 60
+duree_max_s = 1200
+# Taille maximale du fichier, en Mo.
+taille_max_mo = 200
 
 [antenne]
 # Cycle de vie d'un titre (docs/recherches/2026-10-02-cycle-de-vie.md §4) : premier séjour et

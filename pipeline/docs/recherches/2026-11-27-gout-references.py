@@ -1,5 +1,9 @@
 """Étude du 2026-11-27 : le modèle de goût face à des références simples.
 
+Écrit pour la base en version 18 et le code du commit 4371fbd0 (négatifs faibles Deezer) : il ne
+tourne plus sur le code d'après la migration 019. Il reste ici pour qu'on lise comment l'étude a
+été faite ; la refaire demande de l'adapter au fond (`radio/gout/exemples.py`).
+
 Lit une copie de la base (jamais celle en service) et n'écrit rien. Lancement sur le serveur, avec
 le code de cette branche et le `.venv` de production :
 
