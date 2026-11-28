@@ -168,6 +168,25 @@ def test_a_refused_depot_goes_to_refuses_with_its_reason(
     assert conn.execute("SELECT COUNT(*) FROM titres").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(
+    "playlist",
+    [
+        # ffmpeg devine le format au contenu : une liste ffconcat déguisée en MP3 lui ferait lire
+        # un autre fichier, et une liste HLS ouvrir une URL.
+        "ffconcat version 1.0\nfile 'cache.dat'\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nhttp://127.0.0.1:9/x.ts\n#EXT-X-ENDLIST\n",
+    ],
+)
+def test_a_playlist_disguised_as_audio_is_refused(tmp_path: Path, playlist: str) -> None:
+    root = tmp_path / "depots"
+    _audio(root / "x9" / "cache.dat", codec=["-f", "wav"], artist="A", title="T")
+    (root / "x9" / "t.mp3").write_text(playlist, encoding="utf-8")
+    conn = connect(tmp_path / "radio.db")
+    rep = accueillir_depots(conn, root, CFG, NOW)
+    assert (rep.n_added, rep.refused.total()) == (0, 1)
+    assert _refused(root, "x9") in ("format", "fichier illisible")
+
+
 def test_a_too_big_file_is_refused(tmp_path: Path) -> None:
     root = tmp_path / "depots"
     _audio(root / "x9" / "t.wav", artist="A", title="T")  # 70 s en PCM : environ 6 Mo

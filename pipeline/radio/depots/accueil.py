@@ -21,7 +21,7 @@ from typing import Any
 
 from radio.socle.artistes import artiste
 from radio.socle.config import DepotsConfig
-from radio.socle.media import ToolError, isrc_of, probe, read_tags
+from radio.socle.media import AUDIO_CONTAINERS, ToolError, isrc_of, probe, read_tags
 from radio.socle.noms import dedupe_key
 
 REFUSES = "refuses"
@@ -77,6 +77,10 @@ def _accueillir(conn: sqlite3.Connection, folder: Path, cfg: DepotsConfig, now: 
         raise _Refus("déclaré généré par IA")
     try:
         p = probe(file)
+        # Avant toute autre lecture : un conteneur hors liste peut être une liste HLS ou ffconcat
+        # déguisée, qui ferait ouvrir une URL ou lire un autre fichier (socle/media.py).
+        if p.container not in AUDIO_CONTAINERS:
+            raise _Refus("format")
         tags = read_tags(file)
     except ToolError:
         raise _Refus("fichier illisible") from None

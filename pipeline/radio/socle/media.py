@@ -40,12 +40,25 @@ def run_tool(args: list[str]) -> str:
     return r.stdout
 
 
+# ffmpeg devine le format d'un fichier à son contenu, et certains formats sont des listes : une
+# liste HLS lui ferait ouvrir une URL, une liste ffconcat lire un autre fichier du serveur. Les
+# fichiers d'un dépôt viennent de l'extérieur : ffmpeg et ffprobe ne lisent que le fichier local
+# (`-protocol_whitelist`, ffmpeg-protocols), et l'accueil n'admet que les conteneurs audio de
+# `AUDIO_CONTAINERS` (radio/depots/accueil.py).
+LOCAL_ONLY = ["-protocol_whitelist", "file"]
+AUDIO_CONTAINERS = frozenset(
+    {"mp3", "flac", "wav", "aiff", "ogg", "mov,mp4,m4a,3gp,3g2,mj2", "w64", "matroska,webm"}
+)
+
+
 @dataclass(frozen=True)
 class Probe:
     codec: str
     duration_s: float
     # Débit du flux audio seul, sans la pochette intégrée ; ffprobe ne le donne pas pour un FLAC.
     kbps: int | None
+    # Le conteneur reconnu par ffprobe (`format_name`), jugé avant toute autre lecture.
+    container: str = ""
 
 
 def probe(path: Path) -> Probe:
@@ -53,12 +66,13 @@ def probe(path: Path) -> Probe:
         run_tool(
             [
                 "ffprobe",
+                *LOCAL_ONLY,
                 "-v",
                 "error",
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=codec_name,bit_rate:format=duration",
+                "stream=codec_name,bit_rate:format=duration,format_name",
                 "-of",
                 "json",
                 str(path),
@@ -72,6 +86,7 @@ def probe(path: Path) -> Probe:
         codec=str(stream.get("codec_name", "")),
         duration_s=float(fmt.get("duration", 0.0)),
         kbps=int(rate) // 1000 if rate else None,
+        container=str(fmt.get("format_name", "")),
     )
 
 
@@ -92,6 +107,7 @@ def cue_points(path: Path) -> Cue | None:
             "-v",
             "error",
             "-nostats",
+            *LOCAL_ONLY,
             "-i",
             str(path),
             "-map",
@@ -178,6 +194,7 @@ def cover_of(path: Path) -> bytes | None:
                     "-v",
                     "error",
                     "-y",
+                    *LOCAL_ONLY,
                     "-i",
                     str(path),
                     "-an",
@@ -215,10 +232,10 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
     )
     tmp = dest.with_name(f".{dest.name}")
     cover = dest.with_name(f".{dest.stem}.jpg")
-    inputs, maps = ["-i", str(src)], ["-map", "0:a:0"]
+    inputs, maps = [*LOCAL_ONLY, "-i", str(src)], ["-map", "0:a:0"]
     if tags.cover is not None:
         cover.write_bytes(tags.cover)
-        inputs += ["-i", str(cover)]
+        inputs += [*LOCAL_ONLY, "-i", str(cover)]
         maps += [
             "-map",
             "1:0",
@@ -266,7 +283,17 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
 def _format_tags(path: Path) -> dict[str, str]:
     out = json.loads(
         run_tool(
-            ["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)]
+            [
+                "ffprobe",
+                *LOCAL_ONLY,
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags",
+                "-of",
+                "json",
+                str(path),
+            ]
         )
     )
     return {k.lower(): str(v) for k, v in out.get("format", {}).get("tags", {}).items()}
