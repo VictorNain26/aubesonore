@@ -357,16 +357,18 @@ score choisit seulement qui est promu. La passe hebdomadaire applique ces règle
   longtemps, au moins `repos_semaines` (12 semaines).
 - **Péremption** (`vie_semaines`, 78 semaines, BBC Radio 2) : un recurrent sort pour de bon 18 mois
   après sa première diffusion.
-- **Repères** : chacun reste 6 semaines, puis cède sa place à un autre, tiré selon l'écoute parmi
-  ceux qui ne sont pas passés depuis 12 semaines (`reperes_sortis`). Au plus `stock / 6` entrées
-  par passe : le stock se remplit au rythme où il se renouvelle. Tant que les dépôts ne
-  remplissent pas les nouveautés, les découvertes et le fond, la bibliothèque porte l'antenne
-  (décision de Victor du 2026-11-30) : les repères prennent d'un coup la part qui manque, chaque
-  titre manquant compté en passages par semaine (`a_combler`) ; les repères en trop sortent à la
-  fin de leur séjour, une fois les dépôts arrivés, jamais avant. Le tirage, pondéré sans remise
+- **Repères** : chacun reste au moins 6 semaines, puis cède sa place à un autre, tiré selon
+  l'écoute parmi ceux qui ne sont pas passés depuis 12 semaines (`reperes_sortis`). Au plus un
+  repère sur 6 sort par passe, les plus anciens d'abord : entrés ensemble, ils sortent étalés, et
+  la part de la bibliothèque se renouvelle chaque semaine plutôt que d'un bloc (en régime, ~400
+  préparés et mesurés par passe, environ 1 h 30). Le stock se complète à chaque passe. Tant que
+  les dépôts ne remplissent pas les nouveautés, les découvertes et le fond, la bibliothèque porte
+  l'antenne (décision de Victor du 2026-11-30) : les repères prennent d'un coup la part qui
+  manque, chaque titre manquant compté en passages par semaine (`a_combler`) ; les repères en
+  trop sortent avec les autres, à mesure que les dépôts arrivent. Le tirage, pondéré sans remise
   (Efraimidis et Spirakis, 2006), continue jusqu'au besoin : un titre dont l'artiste a déjà un
-  titre à l'antenne est écarté (les artistes comptés), un titre qui échoue ne prend pas la place
-  de son artiste, et ce qui manque quand le vivier est épuisé est compté.
+  titre à l'antenne est écarté, un titre qui échoue ne prend pas la place de son artiste, et ce
+  qui manque à la fin est compté. Une seule copie préparée à la fois sur le disque.
 - **Stocks.** Ceux du fond et des repères découlent de la grille (`[grille]` de
   `editorial.toml`) : part d'antenne × titres par heure × 168 / passages par semaine, ~409
   chacun. Les nouveautés et les découvertes entrent au rythme de la rétention (§4).
@@ -662,6 +664,9 @@ La passe hebdomadaire prend ensuite le relais.
    à part, aux plafonds de la passe (`systemd-run --user --unit=radio-reprise`, 2026-11-30,
    après `antenne`, `mesures` et `grille --aujourdhui`) ; chaque passe ne mesure ensuite que les
    nouveaux dépôts.
+5. Le premier remplissage de l'antenne par la bibliothèque (~2 000 repères : 8 s de préparation
+   et 14 s de mesure chacun, ~13 h) dépasse aussi la passe : `radio antenne`, `radio mesures` et
+   `radio grille --aujourdhui` tournent une fois dans une unité à part, aux mêmes plafonds.
 
 **Déposer un titre à la main** (en attendant la page « Proposer un titre » du site) : un dossier
 par titre dans `RADIO_DEPOTS_DIR` sur le serveur, avec le fichier et, au besoin, sa `fiche.json`

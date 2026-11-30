@@ -61,7 +61,7 @@ def antenne() -> None:
                 "périmés": rep.n_expired,
                 "repères sortis": rep.n_references_out,
                 "repères écartés, artiste déjà à l'antenne": rep.n_references_artist_full,
-                "repères manquants, vivier épuisé": rep.n_references_missing,
+                "repères manquants, vivier épuisé ou échecs": rep.n_references_missing,
                 "oubliés": rep.n_forgotten,
                 "inconnus": rep.n_unknown,
                 "à l'antenne": rep.n_total,
@@ -85,7 +85,7 @@ def antenne() -> None:
             f"{_n(rep.n_unknown)} fichiers inconnus dans antenne/ et repos/",
             f"  repères sans pochette : {_n(rep.n_references_no_cover)}",
             f"  repères écartés, artiste déjà à l'antenne : {_n(rep.n_references_artist_full)} "
-            f"artistes ; manquants, vivier épuisé : {_n(rep.n_references_missing)}",
+            f"artistes ; manquants (vivier épuisé ou échecs) : {_n(rep.n_references_missing)}",
             *(f"  sauté : {s}" for s in rep.skipped_references),
             *(f"  erreur : {e}" for e in rep.errors),
         ]

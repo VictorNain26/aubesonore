@@ -73,6 +73,9 @@ def no_tools(monkeypatch: pytest.MonkeyPatch) -> Tagged:
     tagged: Tagged = []
 
     def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None:
+        # Une copie à la fois : la précédente est effacée une fois envoyée (des milliers au
+        # remplissage du démarrage).
+        assert not any(dest.parent.iterdir())
         tagged.append((int(dest.stem), tags))
         dest.write_bytes(b"mp3")
 
@@ -193,18 +196,18 @@ def test_publish_retained_depots_and_references(tmp_path: Path, no_tools: Tagged
     files = _pending(conn, tmp_path / "depots", retained)
     station = FakeStation([Media(1, "old", "ancien.mp3")])
 
-    # Stock de 12 repères, rempli au rythme où il se renouvelle : 12 / 6 semaines = 2.
+    # Stock de 12 repères, rempli d'un coup : un par artiste de la bibliothèque.
     rep = _run(conn, station, reperes=12)
 
-    assert (rep.n_published, rep.n_references, rep.errors) == (8, 2, [])
-    assert rep.n_total == 10
+    assert (rep.n_published, rep.n_references, rep.errors) == (8, 12, [])
+    assert rep.n_total == 20
     # L'audio d'un dépôt publié est effacé ; sa fiche, preuve de l'accord, reste.
     assert not any(f.exists() for f in files.values())
     assert all((f.parent / "fiche.json").exists() for f in files.values())
     file_of = dict(conn.execute("SELECT titre_id, file FROM titres WHERE provenance = 'depot'"))
     assert all(file_of[t] is None for t in retained)
     cats = dict(conn.execute("SELECT categorie, COUNT(*) FROM antenne GROUP BY 1").fetchall())
-    assert cats == {"decouvertes": 8, "reperes": 2}
+    assert cats == {"decouvertes": 8, "reperes": 12}
     refs = [r[0] for r in conn.execute("SELECT titre_id FROM antenne WHERE categorie = 'reperes'")]
     assert 100000 not in refs  # fichier hors de la racine Plex : jamais lu
     tags = dict(no_tools)
@@ -231,8 +234,8 @@ def test_a_reference_never_gives_an_artist_a_second_title(tmp_path: Path, no_too
 
     rep = _run(conn, station, fond=12, reperes=12)
 
-    # Les 12 artistes sont à l'antenne : le vivier est écarté en entier, les 2 entrées manquent.
-    assert (rep.n_references, rep.n_references_artist_full, rep.n_references_missing) == (0, 12, 2)
+    # Les 12 artistes sont à l'antenne : le vivier est écarté en entier, les 12 repères manquent.
+    assert (rep.n_references, rep.n_references_artist_full, rep.n_references_missing) == (0, 12, 12)
     assert no_tools == []
 
 
@@ -251,12 +254,13 @@ def test_references_fill_at_once_what_depots_leave_empty(tmp_path: Path, no_tool
 
     rep = _run(conn, station, grille=grille)
 
-    assert (rep.n_references, rep.errors) == (10, [])
+    # 6 + 9 = 15 repères voulus, un par artiste : les 12 artistes de la bibliothèque, 3 manquent.
+    assert (rep.n_references, rep.n_references_missing, rep.errors) == (12, 3, [])
     artists = conn.execute(
         "SELECT COUNT(DISTINCT t.artiste_id), COUNT(*) FROM antenne n "
         "JOIN titres t USING (titre_id) WHERE n.categorie = 'reperes'"
     ).fetchone()
-    assert tuple(artists) == (10, 10)
+    assert tuple(artists) == (12, 12)
 
     # Les dépôts arrivent : plus rien à combler, aucun repère n'entre et aucun ne sort avant la
     # fin de son séjour.
@@ -264,6 +268,22 @@ def test_references_fill_at_once_what_depots_leave_empty(tmp_path: Path, no_tool
     station.media += _on_air(conn, arrivals, LATER).media
     rep = _run(conn, station, grille=grille)
     assert (rep.n_references, rep.n_references_out) == (0, 0)
+
+
+def test_references_leave_a_sixth_at_a_time(tmp_path: Path, no_tools: Tagged) -> None:
+    # Breaks if every reference past its stay leaves in the same pass: the library's share would
+    # change all at once every sejour_semaines, and that pass would re-prepare the whole stock.
+    conn = make_model_db(tmp_path)
+    _settle(conn)
+    _library_files(conn)
+    twelve = [(100000 + 10 * a, "reperes") for a in range(12)]
+    station = _on_air(conn, twelve, LATER - timedelta(weeks=7))
+
+    rep = _run(conn, station, reperes=12)
+
+    # Au plus 12 / 6 = 2 sorties, les plus anciennes ; leurs places reviennent à d'autres titres.
+    assert (rep.n_references_out, rep.n_references) == (2, 2)
+    assert conn.execute("SELECT COUNT(*) FROM antenne").fetchone()[0] == 12
 
 
 def test_a_depot_enters_in_its_family(tmp_path: Path, no_tools: Tagged) -> None:
@@ -656,9 +676,9 @@ def test_a_failed_reference_is_skipped_without_failing_the_pass(
     rep = _run(conn, FakeStation(), reperes=48)
 
     assert rep.errors == []
-    # Besoin de 8 : un titre qui échoue ne prend pas la place de son artiste, le tirage continue
-    # jusqu'aux 8 entrées.
-    assert (rep.n_references, rep.n_references_missing) == (8, 0)
+    # Besoin de 48, un titre sur deux échoue : un titre qui échoue ne prend pas la place de son
+    # artiste, les 12 artistes entrent ; le reste manque.
+    assert (rep.n_references, rep.n_references_missing) == (12, 36)
     assert rep.skipped_references
     assert all(s.endswith("ffmpeg : code 1") for s in rep.skipped_references)
 

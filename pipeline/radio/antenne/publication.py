@@ -61,9 +61,10 @@ class RapportAntenne:
     n_returned: int = 0
     n_expired: int = 0
     n_references_out: int = 0
-    # Artistes dont un titre de la bibliothèque a été écarté parce qu'ils sont déjà à l'antenne.
+    # Artistes du vivier des repères écartés parce qu'ils ont déjà un titre à l'antenne.
     n_references_artist_full: int = 0
-    # Repères qui manquent au besoin quand le vivier est épuisé (un titre par artiste, repos).
+    # Repères qui manquent au besoin en fin de tirage : vivier épuisé (un titre par artiste,
+    # repos), ou titres en échec (`skipped_references`, `errors`).
     n_references_missing: int = 0
     n_total: int = 0
     skipped_references: list[str] = field(default_factory=list)
@@ -101,11 +102,15 @@ def _upload(
     now: str,
     rep: RapportAntenne,
 ) -> bool:
+    """Envoie une copie préparée, puis l'efface, envoyée ou non : une seule à la fois sur le
+    disque, quand une passe en prépare des milliers (le remplissage du démarrage)."""
     try:
         m = station.upload(f"{FOLDER}/{tid}.mp3", file.read_bytes())
     except AzuracastError as e:
         rep.errors.append(f"envoi {tid} : {e}")
         return False
+    finally:
+        file.unlink(missing_ok=True)
     _insert(conn, tid, categorie, m, now)
     return True
 
@@ -199,6 +204,7 @@ def publier_retenus(
             try:
                 prepare(src, dest, probe(src).codec, _depot_tags(conn, int(tid), src), rsgain)
             except ToolError as e:
+                dest.unlink(missing_ok=True)
                 rep.errors.append(f"dépôt {tid} : {e}")
                 continue
             if _upload(conn, station, int(tid), str(famille), dest, now, rep):
@@ -411,15 +417,18 @@ def _retire_references(
     now: datetime,
     rep: RapportAntenne,
 ) -> None:
-    """Les repères restés `sejour_semaines` semaines sortent, sauf ceux en cours ou en file
-    d'attente ;
-    leur sortie est datée pour le repos."""
+    """Les repères restés `sejour_semaines` semaines sortent, les plus anciens d'abord, au plus un
+    sur `sejour_semaines` par passe : entrés ensemble (le remplissage du démarrage), ils sortent
+    étalés, et la part de la bibliothèque se renouvelle chaque semaine plutôt que d'un bloc.
+    Ceux en cours ou en file d'attente restent ; leur sortie est datée pour le repos."""
+    total = conn.execute("SELECT COUNT(*) FROM antenne WHERE categorie = 'reperes'").fetchone()[0]
     tired = conn.execute(
         "SELECT titre_id, path, song_id FROM antenne WHERE categorie = 'reperes' "
-        "AND since <= ? ORDER BY titre_id",
+        "AND since <= ? ORDER BY since, titre_id",
         (_weeks_ago(now, cfg.sejour_semaines),),
     ).fetchall()
     out = [(int(t), str(p)) for t, p, s in tired if s not in busy]
+    out = out[: math.ceil(total / cfg.sejour_semaines)]
     removed = _remove(conn, station, [p for _, p in out], rep)
     still = {int(r[0]) for r in conn.execute("SELECT titre_id FROM antenne")}
     stamp = now.isoformat()
@@ -484,31 +493,31 @@ def tourner_reperes(
     now: datetime,
     rep: RapportAntenne,
 ) -> None:
-    """Les repères tournent aussi : chacun reste `sejour_semaines` semaines, puis cède sa place à un
-    autre, tiré selon l'écoute parmi ceux qui ne sont pas passés depuis `repos_semaines` semaines.
-    Leur stock se remplit au rythme où il se renouvelle, `stock / sejour_semaines` entrées par
-    passe. Tant que les dépôts manquent, la bibliothèque porte l'antenne : les repères prennent
-    d'un coup la part que les autres catégories n'ont pas (`a_combler`), et les repères en trop
-    sortent à la fin de leur séjour, quand les dépôts sont là. Un titre dont l'artiste a déjà un
-    titre à l'antenne est écarté et compté ; le tirage continue jusqu'au besoin. Le fichier Plex
-    n'est que lu : ses balises (album, ISRC) et sa pochette passent dans la copie préparée,
-    déposée puis effacée."""
+    """Les repères tournent aussi : chacun reste au moins `sejour_semaines` semaines, puis cède sa
+    place à un autre (`_retire_references`), tiré selon l'écoute parmi ceux qui ne sont pas passés
+    depuis `repos_semaines` semaines. Le stock se complète à chaque passe : les entrées suivent les
+    sorties, étalées. Tant que les dépôts manquent, la bibliothèque porte l'antenne : les repères
+    prennent d'un coup la part que les autres catégories n'ont pas (`a_combler`) ; les repères en
+    trop sortent avec les autres, à mesure que les dépôts arrivent. Un titre dont l'artiste a déjà
+    un titre à l'antenne est écarté ; le tirage continue jusqu'au besoin, et ce qui manque à la fin
+    (vivier épuisé, échecs) est compté. Le fichier Plex n'est que lu : ses balises (album, ISRC) et
+    sa pochette passent dans la copie préparée, déposée puis effacée."""
     _retire_references(conn, station, cfg, busy, now, rep)
-    stock, comble = grille.stock("reperes"), a_combler(conn, grille)
     on_air = conn.execute("SELECT COUNT(*) FROM antenne WHERE categorie = 'reperes'").fetchone()[0]
-    need = min(stock + comble - on_air, math.ceil(stock / cfg.sejour_semaines) + comble)
+    need = grille.stock("reperes") + a_combler(conn, grille) - on_air
     if need <= 0:
         return
     pool = _reference_pool(conn, cfg, now, root)
-    # Tirage pondéré sans remise de tout le vivier, dans l'ordre : clés exponentielles divisées
-    # par le poids (Efraimidis et Spirakis, « Weighted random sampling with a reservoir », 2006).
-    w = np.array([poids_ecoute(int(r[4])) for r in pool])
-    order = np.argsort(rng.exponential(size=len(pool)) / w, kind="stable")
     taken = {
         int(r[0])
         for r in conn.execute("SELECT t.artiste_id FROM antenne n JOIN titres t USING (titre_id)")
     }
-    added, set_aside = 0, set()
+    rep.n_references_artist_full = len({int(r[5]) for r in pool} & taken)
+    # Tirage pondéré sans remise de tout le vivier, dans l'ordre : clés exponentielles divisées
+    # par le poids (Efraimidis et Spirakis, « Weighted random sampling with a reservoir », 2006).
+    w = np.array([poids_ecoute(int(r[4])) for r in pool])
+    order = np.argsort(rng.exponential(size=len(pool)) / w, kind="stable")
+    added = 0
     with tempfile.TemporaryDirectory() as tmp:
         for i in order:
             if added >= need:
@@ -516,7 +525,6 @@ def tourner_reperes(
             tid, artist, title, file = int(pool[i][0]), str(pool[i][1]), str(pool[i][2]), pool[i][3]
             artist_id, album = int(pool[i][5]), str(pool[i][6])
             if artist_id in taken:
-                set_aside.add(artist_id)
                 continue
             dest = Path(tmp) / f"{tid}.mp3"
             src = Path(str(file))
@@ -525,15 +533,16 @@ def tourner_reperes(
                 tags = Tags(artist, title, album, cover_of(src), isrc_of(read_tags(src)))
                 prepare(src, dest, p.codec, tags, rsgain)
             except ToolError as e:
+                dest.unlink(missing_ok=True)
                 rep.skipped_references.append(f"repère {tid} : {e}")
                 continue
-            if _upload(conn, station, tid, "reperes", dest, now.isoformat(), rep):
-                taken.add(artist_id)
-                added += 1
-                rep.n_references += 1
-                if tags.cover is None:
-                    rep.n_references_no_cover += 1
-    rep.n_references_artist_full = len(set_aside)
+            if not _upload(conn, station, tid, "reperes", dest, now.isoformat(), rep):
+                continue
+            taken.add(artist_id)
+            added += 1
+            rep.n_references += 1
+            if tags.cover is None:
+                rep.n_references_no_cover += 1
     rep.n_references_missing = need - added
 
 
