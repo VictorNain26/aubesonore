@@ -22,15 +22,12 @@ MemoryHigh=3584M
 MemoryMax=4608M
 TimeoutStartSec=12h
 # Une étape en échec arrête la suite : pas de sélection sur des notes périmées.
-# gout ne réentraîne que s'il y a des votes nouveaux ou corrigés ; il note toujours les candidats.
-# nouveautes et favoris préfixés de « - » : une source en panne n'arrête pas la passe
-# (systemd.service(5), « Command lines ») ; bilan fait échouer la passe en fin de course.
-# Plus de telechargement depuis le 2026-11-28 : Soulseek est une reproduction sans l'accord des
-# producteurs (L213-1 CPI), incompatible avec une radio en règle (docs/conception.md §5).
+# gout ne réentraîne que si ses exemples ont changé (votes, dépôts mesurés) ; il note toujours les
+# dépôts en attente. bilan fait échouer la passe en fin de course (systemd.service(5),
+# « Command lines »). Les titres viennent de la bibliothèque Plex et des dépôts d'artistes
+# (docs/conception.md §1) : rien n'est téléchargé.
 ExecStart=%h/aubesonore/pipeline/.venv/bin/radio bibliotheque
-ExecStart=%h/aubesonore/pipeline/.venv/bin/radio decouverte
-ExecStart=-%h/aubesonore/pipeline/.venv/bin/radio nouveautes
-ExecStart=-%h/aubesonore/pipeline/.venv/bin/radio favoris
+ExecStart=%h/aubesonore/pipeline/.venv/bin/radio depots
 ExecStart=%h/aubesonore/pipeline/.venv/bin/radio empreintes
 ExecStart=%h/aubesonore/pipeline/.venv/bin/radio gout
 ExecStart=%h/aubesonore/pipeline/.venv/bin/radio tirage

@@ -1,18 +1,16 @@
 """Sélection hebdomadaire des votes et bulletins en attente.
 
-- Examen : tirage uniforme dans chaque famille de la dernière fournée notée (découvertes,
-  nouveautés), retenus ou non, à parts égales : sans cela, les ~300 nouveautés d'une fournée de
-  ~1 100 titres ne recevraient que 3 votes par semaine, et aucune source ne serait jugée avant
-  des mois. Les deux modèles comparés sont notés sur les mêmes votes, et le taux de oui des
-  retenus se lit sur les bulletins marqués `retenu`. Un vote d'examen n'est jamais un exemple
+- Examen : tirage uniforme dans chaque famille des dépôts notés en attente (découvertes,
+  nouveautés), retenus ou non, à parts égales : une famille peu fournie reçoit quand même ses
+  votes. Les deux modèles comparés sont notés sur les mêmes votes, et le taux de oui des retenus
+  se lit sur les bulletins marqués `retenu`. Un vote d'examen n'est jamais un exemple
   d'entraînement (radio/gout/exemples.py).
-- Leçon : les titres les plus incertains (note la plus proche de la coupure de leur famille,
-  découvertes ou nouveautés, dans la dernière fournée), au plus un par artiste : échantillonnage
-  par incertitude (Settles, Active Learning Literature Survey, 2009). La coupure est la limite
-  qui a tranché : le plancher de la famille s'il a écarté des titres, sinon sa plus basse note
-  retenue.
+- Leçon : les titres les plus incertains (note la plus proche de la coupure de leur famille), au
+  plus un par artiste : échantillonnage par incertitude (Settles, Active Learning Literature
+  Survey, 2009). La coupure est la limite qui a tranché : le plancher de la famille s'il a écarté
+  des titres, sinon sa plus basse note retenue.
 - À l'aveugle : l'ordre de présentation est tiré au hasard, la page ne montre que l'artiste et
-  le titre.
+  le titre, et fait écouter le fichier du dépôt.
 - Un titre voté ou déjà présenté ne revient jamais. Tant qu'un bulletin attend, aucune nouvelle
   sélection : les semaines sans vote ne s'empilent pas.
 - Un vote se corrige tant que sa sélection est la dernière : la passe suivante l'apprend
@@ -27,7 +25,6 @@ from typing import Any
 
 import numpy as np
 
-from radio.decouverte.familles import FAMILY
 from radio.gout.modele import id_en_service
 
 
@@ -36,7 +33,7 @@ class AucunModeleEnServiceError(Exception):
 
 
 class AucuneNoteError(Exception):
-    """Le modèle en service n'a noté aucun candidat."""
+    """Le modèle en service n'a noté aucun dépôt en attente."""
 
 
 class BulletinsEnAttenteError(Exception):
@@ -64,8 +61,7 @@ class VoteExprime:
 class Tirage:
     tirage_id: int | None  # None : rien à présenter
     modele_id: int
-    fournee_id: int
-    n_batch: int  # titres de la dernière fournée encore jamais présentés
+    n_batch: int  # dépôts en attente encore jamais présentés
     exam: list[int]
     lesson: list[int]
 
@@ -145,10 +141,8 @@ def _pick_lessons(
     examinés (ce qui écarte aussi les titres de l'examen)."""
     lesson: list[int] = []
     artists = set(examined)
-    uncertain = [r for r in rows if FAMILY[str(r[5])] in cuts]
-    for r in sorted(
-        uncertain, key=lambda r: (abs(float(r[1]) - cuts[FAMILY[str(r[5])]]), int(r[0]))
-    ):
+    uncertain = [r for r in rows if str(r[5]) in cuts]
+    for r in sorted(uncertain, key=lambda r: (abs(float(r[1]) - cuts[str(r[5])]), int(r[0]))):
         if len(lesson) == n_lesson:
             break
         tid, artist = int(r[0]), int(r[4])
@@ -174,21 +168,15 @@ def tirer_bulletins(
     modele_id = id_en_service(conn)
     if modele_id is None:
         raise AucunModeleEnServiceError
-    last_run = conn.execute(
-        "SELECT MAX(c.fournee_id) FROM notes s JOIN candidats c USING (titre_id) "
-        "WHERE s.modele_id = ?",
-        (modele_id,),
-    ).fetchone()[0]
-    if last_run is None:
+    if not conn.execute("SELECT 1 FROM notes WHERE modele_id = ?", (modele_id,)).fetchone():
         raise AucuneNoteError
-    fournee_id = int(last_run)
+    # Les dépôts notés dont l'audio est encore là : la page de vote doit pouvoir les faire écouter.
     rows = conn.execute(
         """
-        SELECT s.titre_id, s.score, s.retenu, c.fournee_id, t.artiste_id, c.source
+        SELECT s.titre_id, s.score, s.retenu, 0, t.artiste_id, t.famille
         FROM notes s
-        JOIN candidats c ON c.titre_id = s.titre_id
         JOIN titres t ON t.titre_id = s.titre_id
-        WHERE s.modele_id = ?
+        WHERE s.modele_id = ? AND t.file IS NOT NULL
           AND s.titre_id NOT IN (SELECT titre_id FROM votes)
           AND s.titre_id NOT IN (SELECT titre_id FROM bulletins)
         ORDER BY s.titre_id
@@ -197,24 +185,20 @@ def tirer_bulletins(
     ).fetchall()
     families: dict[str, list[int]] = {}
     for r in rows:
-        if int(r[3]) == fournee_id:
-            families.setdefault(FAMILY[str(r[5])], []).append(int(r[0]))
+        families.setdefault(str(r[5]), []).append(int(r[0]))
     retenu = {int(r[0]) for r in rows if int(r[2]) == 1}
     # La coupure d'une famille est la limite qui a vraiment tranché : son plancher s'il a écarté
     # des titres alors que le quota restait, sinon la plus basse note retenue. Une famille sans
     # l'un ni l'autre n'a pas de coupure, donc pas de leçon.
     cuts: dict[str, float] = {}
-    for source, lowest, any_floored in conn.execute(
-        "SELECT c.source, MIN(CASE WHEN s.retenu = 1 THEN s.score END), MAX(s.sous_plancher) "
-        "FROM notes s JOIN candidats c USING (titre_id) WHERE c.fournee_id = ? "
-        "GROUP BY c.source",
-        (fournee_id,),
+    for family, lowest, any_floored in conn.execute(
+        "SELECT t.famille, MIN(CASE WHEN s.retenu = 1 THEN s.score END), MAX(s.sous_plancher) "
+        "FROM notes s JOIN titres t USING (titre_id) GROUP BY t.famille"
     ):
-        family = FAMILY[str(source)]
         if any_floored:
-            cuts[family] = min(cuts.get(family, 1.0), floor[family])
+            cuts[str(family)] = floor[str(family)]
         elif lowest is not None:
-            cuts[family] = min(cuts.get(family, 1.0), float(lowest))
+            cuts[str(family)] = float(lowest)
     exam = _draw_exam(families, n_exam, rng)
     # Un artiste d'examen, de cette sélection ou d'une précédente, ne reçoit jamais de vote de
     # leçon : le modèle candidat l'aurait vu, pas celui en service, et l'examen le favoriserait.
@@ -228,7 +212,7 @@ def tirer_bulletins(
     lesson = _pick_lessons(rows, cuts, examined, n_lesson)
     chosen = [(t, "examen") for t in exam] + [(t, "lecon") for t in lesson]
     if not chosen:
-        return Tirage(None, modele_id, fournee_id, sum(map(len, families.values())), [], [])
+        return Tirage(None, modele_id, sum(map(len, families.values())), [], [])
     positions = rng.permutation(len(chosen))
     with conn:
         cur = conn.execute(
@@ -243,4 +227,4 @@ def tirer_bulletins(
                 for (tid, type_), p in zip(chosen, positions, strict=True)
             ],
         )
-    return Tirage(tirage_id, modele_id, fournee_id, sum(map(len, families.values())), exam, lesson)
+    return Tirage(tirage_id, modele_id, sum(map(len, families.values())), exam, lesson)

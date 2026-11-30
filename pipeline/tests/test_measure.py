@@ -1,57 +1,37 @@
-import logging
 import sqlite3
 from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
-import pytest
 
 from radio.empreintes.calcul import calculer_empreintes
 from radio.empreintes.effnet import DIM, MODEL_TAG, from_blob
 from radio.socle.db import connect
-from radio.sources.deezer import DeezerError, DeezerTrack, DeezerUnavailable
+from tests.model_factory import add_depot
 
-URL = "https://cdnt-preview.dzcdn.net/x.mp3?hdnea=SIGNED-SECRET"
 VEC = np.full(DIM, 1 / np.sqrt(DIM), dtype=np.float32)
 
 
-def dt(tid: int) -> DeezerTrack:
-    return DeezerTrack(tid, "T", "T", 200, 500, 1, "Knife", True)
-
-
-class FakeDeezer:
-    def __init__(self, tracks: dict[int, object], fail_download: bool = False) -> None:
-        self._tracks = tracks
-        self.fail_download = fail_download
-
-    def track(self, track_id: int) -> object:
-        v = self._tracks[track_id]
-        if isinstance(v, Exception):
-            raise v
-        return v
-
-    def download(self, url: str) -> bytes:
-        assert url == URL
-        if self.fail_download:
-            raise DeezerError("preview HTTP 404")
-        return b"mp3"
-
-
 class FakeEmbedder:
-    def __init__(self, result: npt.NDArray[np.float32] | None = VEC) -> None:
-        self.result = result
+    """Lit le premier octet du fichier : `x` est illisible, le reste donne VEC."""
 
-    def embed(self, data: bytes, suffix: str = ".mp3") -> npt.NDArray[np.float32] | None:
-        return self.result
+    def __init__(self) -> None:
+        self.paths: list[Path] = []
+
+    def embed_file(self, path: Path) -> npt.NDArray[np.float32] | None:
+        self.paths.append(path)
+        return None if path.read_bytes()[:1] == b"x" else VEC
 
 
-def db(tmp_path: Path, n: int = 5) -> sqlite3.Connection:
+def db(tmp_path: Path, files: dict[int, bytes | None]) -> sqlite3.Connection:
+    """Un dépôt par entrée : son fichier écrit (contenu donné), absent (None) ou sans fichier
+    en base (clé négative)."""
     conn = connect(tmp_path / "radio.db")
-    conn.execute("INSERT INTO artistes (artiste_id, name) VALUES (1, 'Knife')")
-    conn.executemany(
-        "INSERT INTO titres VALUES (?, 1, 'T', 'candidat', ?, 'd')",
-        [(i, f"k{i}") for i in range(1, n + 1)],
-    )
+    for tid, content in files.items():
+        path = tmp_path / f"{abs(tid)}.flac"
+        if content is not None:
+            path.write_bytes(content)
+        add_depot(conn, abs(tid), 1, f"T{abs(tid)}", file=None if tid < 0 else str(path))
     conn.commit()
     return conn
 
@@ -60,51 +40,24 @@ def rows(conn: sqlite3.Connection) -> dict[int, str]:
     return {r["titre_id"]: r["status"] for r in conn.execute("SELECT * FROM empreintes")}
 
 
-def test_statuses(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.DEBUG)
-    conn = db(tmp_path)
-    dz = FakeDeezer(
-        {
-            1: (dt(1), URL),
-            2: (dt(2), None),
-            3: None,
-            4: DeezerError("code 501"),
-            5: (dt(5), URL),
-        }
-    )
+def test_each_file_is_measured_once_from_its_own_path(tmp_path: Path) -> None:
+    conn = db(tmp_path, {1: b"ok", 2: b"x", 3: None, -4: None})
     emb = FakeEmbedder()
-    rep = calculer_empreintes(conn, dz, emb, "d")
-    assert (rep.n_todo, rep.n_ok, rep.n_no_preview, rep.n_gone) == (5, 2, 1, 1)
-    assert (rep.n_audio_failed, rep.errors) == (0, ["Knife — T (DeezerError)"])
-    assert rows(conn) == {1: "ok", 2: "sans_extrait", 3: "disparu", 5: "ok"}
-    blob = conn.execute("SELECT embedding, model FROM empreintes WHERE titre_id = 1")
-    b, model = blob.fetchone()
+    rep = calculer_empreintes(conn, emb, "d")
+    # 3 titres ont un fichier en base ; l'absent sur disque attend la passe suivante.
+    assert (rep.n_todo, rep.n_ok, rep.n_audio_failed, rep.n_missing) == (3, 1, 1, 1)
+    assert rows(conn) == {1: "ok", 2: "audio_rate"}
+    b, model = conn.execute("SELECT embedding, model FROM empreintes WHERE titre_id = 1").fetchone()
     assert np.array_equal(from_blob(b), VEC) and model == MODEL_TAG
-    dump = "\n".join(conn.iterdump())
-    assert "SIGNED-SECRET" not in dump and "SIGNED-SECRET" not in caplog.text
-    dz._tracks[4] = (dt(4), URL)
-    assert calculer_empreintes(conn, dz, emb, "d2").n_todo == 1
+    assert emb.paths == [tmp_path / "1.flac", tmp_path / "2.flac"]
+
+    (tmp_path / "3.flac").write_bytes(b"ok")
+    rep = calculer_empreintes(conn, emb, "d2")
+    assert (rep.n_todo, rep.n_ok) == (1, 1)
+    assert rows(conn)[3] == "ok"
 
 
-def test_failed_audio(tmp_path: Path) -> None:
-    # Téléchargement refusé, puis audio illisible : deux bases d'un titre chacune.
-    conn = db(tmp_path / "a", n=1)
-    calculer_empreintes(
-        conn, FakeDeezer({1: (dt(1), URL)}, fail_download=True), FakeEmbedder(), "d"
-    )
-    conn2 = db(tmp_path / "b", n=1)
-    calculer_empreintes(conn2, FakeDeezer({1: (dt(1), URL)}), FakeEmbedder(None), "d")
-    assert rows(conn) == {1: "audio_rate"}
-    assert rows(conn2) == {1: "audio_rate"}
-
-
-def test_unavailable_commits_work_done_and_names_track(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.WARNING)
-    conn = db(tmp_path, n=3)
-    dz = FakeDeezer({1: (dt(1), URL), 2: (dt(2), None), 3: DeezerUnavailable("code 4")})
-    with pytest.raises(DeezerUnavailable):
-        calculer_empreintes(conn, dz, FakeEmbedder(), "d")
-    assert set(rows(conn)) == {1, 2}
-    assert caplog.messages == ["measure: stopped at track T (3)"]
+def test_work_is_kept_in_small_batches(tmp_path: Path) -> None:
+    conn = db(tmp_path, {i: b"ok" for i in range(1, 6)})
+    rep = calculer_empreintes(conn, FakeEmbedder(), "d", batch=2)
+    assert rep.n_ok == 5 and len(rows(conn)) == 5

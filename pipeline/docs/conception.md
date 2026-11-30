@@ -5,8 +5,9 @@ d'AubeSonore, au-dessus des quatre pièces, sont dans `docs/vision.md` à la rac
 sont dans `docs/recherches/`. Quand le système réel contredit ce document, le système a raison et
 ce document se corrige.
 
-État au 2026-10-13 : les étapes 1 à 7 tournent chaque semaine, la grille (étape 8) chaque soir ;
-la CI veille, la page de vote est en service. L'antenne ne diffuse que `antenne/`.
+État au 2026-11-28 : la radio note les dépôts reçus avec l'accord de leurs artistes et tire ses
+repères de la bibliothèque Plex (§3) ; la passe tourne chaque semaine, la grille chaque soir ; la
+CI veille, la page de vote est en service. L'antenne ne diffuse que `antenne/`.
 
 ## Vocabulaire
 
@@ -23,29 +24,24 @@ techniques (`conn`, `path`, `client`, `retry`) et les noms des outils (`song_id`
 |---|---|
 | passe | La passe hebdomadaire du dimanche, toutes étapes, rattachée par `$INVOCATION_ID`. Rien d'autre. |
 | étape | Une commande de la passe ; chacune écrit son rapport. |
-| fournée | Les candidats d'une semaine, numérotés (ex-« passe n° » de découverte, `discover_runs`, `Batch`). |
-| graine | Artiste de la bibliothèque tiré, selon l'écoute, pour chercher des voisins. |
-| voisin | Artiste proche d'une graine, confirmé par Deezer et Last.fm, hors bibliothèque. |
-| candidat | Titre d'une fournée, à noter. Sa *source* : `voisin`, `hypem`, `deezer_editorial`. |
-| famille | Découvertes (source `voisin`) ou nouveautés (`hypem`, `deezer_editorial`) ; chacune a sa coupure. |
-| découvertes | La famille des voisins, et la catégorie d'antenne du même nom. Rien d'autre. |
-| nouveautés | La famille des titres récents choisis par des humains, et sa catégorie d'antenne. |
-| favori | Favori Hype Machine de Victor : plus une découverte, mesure du goût. |
-| négatif | Titre d'un artiste de `config/negatives.toml`, exemple négatif faible. |
-| empreinte | Vecteur Discogs-EffNet de l'extrait Deezer de 30 s ; ce que le modèle lit. |
+| dépôt | Un titre reçu avec l'accord de son artiste, dans `depots/<id>/` avec sa fiche (§3.1). |
+| attente | Les dépôts accueillis dont l'audio est encore là : ni publiés ni effacés. |
+| famille | Découvertes ou nouveautés, dite par la fiche du dépôt ; chacune a sa coupure. |
+| découvertes | La famille par défaut des dépôts, et la catégorie d'antenne du même nom. |
+| nouveautés | La famille des sorties récentes, et sa catégorie d'antenne. |
+| fond (goût) | Les dépôts sans vote, négatifs faibles du modèle (`poids_fond`). |
+| empreinte | Vecteur Discogs-EffNet des 30 s centrales du fichier ; ce que le modèle lit. |
 | modèle | La régression logistique du goût ; *en service* ou non. |
-| note | Le score d'un candidat par le modèle en service. |
+| note | Le score d'un dépôt en attente par le modèle en service. |
 | coupure | La note sous laquelle une famille ne retient plus. |
 | plancher | La note sous laquelle aucune nouveauté n'est retenue (`plancher_nouveautes`). Rien d'autre. |
-| retenu | Candidat au-dessus de la coupure, et du plancher pour une nouveauté. |
+| retenu | Dépôt au-dessus de la coupure, et du plancher pour une nouveauté. |
 | tirage | Les bulletins d'une semaine : examen et leçon (ex-« sélection »). |
 | bulletin | Un titre soumis au vote, d'examen ou de leçon. |
 | examen | Bulletins tirés au hasard, qui jugent le modèle et les sources, jamais l'entraînent. |
 | leçon | Bulletins proches de la coupure, qui entraînent le modèle. |
-| téléchargement | Recherche sur Soulseek, contrôle de l'identité, préparation du fichier. |
-| tentatives minimales | Tentatives avant de juger le taux de réussite (`tentatives_min_pour_taux`), ex-« plancher » du §5. |
 | antenne | La bibliothèque publiée sur AzuraCast, et l'étape qui la tient. |
-| provenance | D'où vient un titre à l'antenne : `telecharge` (ex-`decouverte`) ou `repere`. |
+| provenance | D'où vient un titre : `bibliotheque` (Plex) ou `depot`. |
 | catégorie | Sa place dans la grille : `nouveautes`, `decouvertes`, `fond`, `repos`, `reperes`. |
 | séjour | Le premier passage d'un titre en nouveautés ou découvertes (6 semaines). |
 | fond | Titres promus en fin de séjour, qui alternent avec le repos. |
@@ -87,11 +83,11 @@ métier, les réglages, la base et les champs Python qui reprennent une colonne
 | valeurs `library`, `candidate`, `negative`, `favorite` ; `decouverte` | `bibliotheque`, `candidat`, `negatif`, `favori` ; `telecharge` |
 | valeurs `ready`, `failed`, `published` ; `matched`, `unmatched` ; `no_preview`, `audio_failed`, `gone` | `pret`, `echec`, `publie` ; `trouve`, `non_trouve` ; `sans_extrait`, `audio_rate`, `disparu` |
 
-Une colonne que le code ne relit pas reste si elle garde l'historique que lisent les études
-(`docs/recherches/`) : les dates (`added_at`, `attempted_at`, `measured_at`…), la graine et le
-voisin d'un candidat, le verdict et les métriques de chaque modèle, l'identifiant AzuraCast
-(`media_id`), la valence mesurée. Seule `votes.source`, toujours `'page'`, ne portait rien : elle est partie
-avec la migration 018.
+La migration 019 (2026-11-28) a remis la base à neuf pour le nouveau circuit (§3) : les tables
+de l'ancien (`bibliotheque`, `rapprochements`, `fournees`, `graines`, `candidats`,
+`artistes_negatifs`, `telechargements`) ont disparu, et `titre_id`, `artiste_id` ne sont plus
+des identifiants Deezer mais ceux de la base. L'ancienne base reste dans les sauvegardes, pour
+l'historique que lisent les études datées.
 
 ## 1. But
 
@@ -118,95 +114,99 @@ pas, qu'il aurait pu choisir, enchaînés selon le moment de la journée.
 - **Un repli silencieux est pire qu'une panne.** Tout ce qui est sauté est compté et nommé dans
   le rapport de passe.
 - **Tout se mesure.** Un signal ou un mécanisme qui ne prouve pas son utilité est retiré.
-- **Aucun secret** dans les journaux, les exceptions, les tests ou les commits : jeton Plex, clés
-  Last.fm et Soulseek, URL d'extraits Deezer signées.
+- **Aucun secret** dans les journaux, les exceptions, les tests ou les commits : jeton Plex, clé
+  d'API AzuraCast, mots de passe SMTP.
+- **En règle.** Aucune source dont les conditions excluent une webradio, aucun fichier dont
+  l'artiste n'a pas donné son accord ou que Victor ne possède pas (§3).
 
 ## 3. La chaîne
 
+Depuis le 2026-11-28, la radio ne cherche plus de titres à télécharger : elle note ce qu'elle
+reçoit avec l'accord des artistes, et garde ce qui est dans sa couleur. Deezer, Hype Machine,
+Last.fm et Soulseek sont sortis, leurs conditions ou la loi l'imposant
+(`docs/vision.md` §4 à la racine du dépôt) :
+- **Deezer** interdit son API à une webradio et tout usage de ses extraits hors de son widget
+  (developers.deezer.com/termsofuse §III.3, §III.4, §III.7) ;
+- **Hype Machine** interdit les robots et la copie de son contenu (hypem.com/terms §5) ;
+- **télécharger sur Soulseek** est une reproduction sans l'accord des producteurs (L213-1 CPI,
+  punie par L335-4), que le dossier soit partagé ou non.
+
 ```
-Plex ─► 1 bibliothèque ─► 2 découverte ─► 3 empreinte ─► 4 goût ─► 5 acquisition
-                                                           ▲             │
-                                              votes ───────┘             ▼
-                                                            6 préparation ─► 7 antenne ─► AzuraCast
-                                                                                 │
-                                                  8 mesures (passe) et grille (passe et chaque soir)
+Plex « Musique » ─► 1 bibliothèque ─────────────┐
+depots/<id>/ ─────► 2 dépôts ─► 3 empreinte ─► 4 goût ─► 5 antenne ─► AzuraCast
+                                    ▲            ▲         │
+                                    └── votes ───┘         ▼
+                                              6 mesures (passe) et grille (passe et chaque soir)
 ```
 
 Une passe hebdomadaire enchaîne les étapes. Chacune écrit ses compteurs dans le rapport de passe
-(§8.1) et s'arrête proprement si une source tombe : le travail fait est gardé et la passe
-suivante reprend.
+(§8.1) : le travail fait est gardé et la passe suivante reprend.
 
 | Étape | Rôle | Outils |
 |---|---|---|
-| 1 Bibliothèque | Lire Plex, rapprocher chaque titre de Deezer (strict : artiste, titre, durée ±3 s ; un seul des artistes d'un crédit « A & B » ou « A, B » suffit, jamais sur « and ») | python-plexapi, API Deezer |
-| 2 Découverte | 15 graines par semaine, tirées selon l'écoute ; voisins confirmés par Deezer `related` ET Last.fm `getSimilar` (`recherches/2026-09-24-sources-decouverte.md`) ; 10 titres par voisin. Un voisin sans titre est sauté et nommé. Une source qui répond vide partout est indisponible, d'après les taux mesurés le 2026-10-04 : aucun artiste relié pour aucune graine (9,5 % des artistes de la bibliothèque n'en ont pas sur Deezer), aucun similaire pour aucune graine (2 % sur Last.fm), aucun titre pour aucun voisin (1 artiste relié sur 1 809) ; l'étape échoue alors et garde ses graines (le 2026-10-04, 126 voisins vides étaient passés pour une découverte sans résultat) | API Deezer, Last.fm |
-| 2b Nouveautés | Titres récents choisis par des humains, ajoutés à la fournée (§3.1) | API Hype Machine v2, API Deezer |
-| 2c Favoris | Les favoris Hype Machine de Victor : plus des découvertes, et mesure du goût (§3.2) | API Hype Machine v2, API Deezer |
-| 3 Empreinte | Empreinte Discogs-EffNet de l'extrait Deezer de 30 s | essentia-tensorflow, modèle MTG épinglé |
-| 4 Goût | Régression logistique sur l'empreinte ; chaque fournée est classée par famille (découvertes, nouveautés) et les mieux notés de chacune sont retenus, au-dessus d'un plancher pour les nouveautés | scikit-learn |
-| 5 Acquisition | Télécharger les retenus en MP3 et prouver l'identité de chaque fichier | Sockseek, ffprobe, fpcalc |
-| 6 Préparation | FLAC → V0, ReplayGain, balises | ffmpeg, rsgain |
-| 7 Antenne | Tenir la bibliothèque d'antenne et la publier sur AzuraCast | API AzuraCast |
-| 8 Enchaînement | Fil qui dérive selon une grille 7 × 24 h | Essentia (MusiCNN, DEAM, TempoCNN), AzuraCast |
+| 1 Bibliothèque | Lire la section Plex « Musique » : un titre par piste, avec son artiste, son nombre d'écoutes et son fichier | python-plexapi |
+| 2 Dépôts | Accueillir chaque dépôt (§3.1) : contrôle du fichier et de sa fiche, doublons écartés | ffprobe |
+| 3 Empreinte | Empreinte Discogs-EffNet des 30 s centrales du fichier lui-même | essentia-tensorflow, modèle MTG épinglé |
+| 4 Goût | Régression logistique sur l'empreinte ; les dépôts en attente sont classés par famille (découvertes, nouveautés) et les mieux notés de chacune sont retenus, au-dessus d'un plancher pour les nouveautés | scikit-learn |
+| 5 Antenne | Publier les dépôts retenus (préparés : MP3 V0, ReplayGain, points de coupe, balises du fichier), effacer les autres, faire vivre chaque titre et tourner les repères de la bibliothèque | ffmpeg, rsgain, API AzuraCast |
+| 6 Enchaînement | Fil qui dérive selon une grille 7 × 24 h | Essentia (MusiCNN, DEAM, TempoCNN), AzuraCast |
 
-### 3.1 Sources et nouveautés
+### 3.1 Les dépôts
 
-La qualité des sources fait celle de l'antenne : le modèle trie, il n'invente rien. Deux
-familles de sources alimentent chaque fournée, et chaque candidat garde la sienne
-(`candidats.source`, avec le blog ou le genre dans `detail`) :
+Un dépôt est un titre reçu avec l'accord de son artiste : une promo envoyée à la radio, un titre
+proposé par l'artiste, et demain la page « Proposer un titre » du site, qui écrira dans le même
+dossier (`docs/vision.md` §4.3). Il arrive dans `RADIO_DEPOTS_DIR` (par défaut `data/depots/`),
+un dossier par dépôt :
 
-- **Voisins** (découverte) : voisins confirmés de tes artistes, leurs titres les plus écoutés.
-- **Nouveautés** : des titres récents choisis par des humains, pour un mélange de découverte et
-  de nouveauté (décision de Victor, 2026-10-01).
-  - **Hype Machine**, classement « lastweek » des blogs (`pages_hypem`), retrouvé sur Deezer
-    par la règle stricte de la bibliothèque. L'API v2 n'a pas de documentation publique et
-    `api.hypem.com/robots.txt` refuse les robots : usage choisi en connaissance de cause, à
-    quelques requêtes par semaine, User-Agent identifié ; une réponse hors format est une
-    source sautée et nommée, jamais une liste vide.
-  - **Sélections éditoriales Deezer** (`/editorial/{genre}/selection`), genres
-    `deezer_editorial` (depuis le 2026-10-02 : alternative, electro, dance, jazz, classique,
-    rock, folk, blues et brésilienne, choisis sur les notes du modèle ; pop, rap, R&B,
-    asiatique et soul & funk à l'essai, goûts de Victor ; `recherches/2026-10-02-cycle-de-vie.md`
-    §9), les `titres_par_album` titres les plus écoutés de chaque album. Le modèle trie titre
-    par titre : la K-pop ou le rap grand public d'une sélection ne passent pas la coupure.
-    Deezer exclut la musique générée par IA de ses playlists éditoriales (page « AI-generated
-    music labelling », consultée le 2026-10-01).
-  - Écartés : les « dernières sorties » Deezer d'un voisin (compilations d'archives, et place
-    idéale d'un faux album IA, que l'API ne signale pas) ; `/editorial/{genre}/releases`
-    (vide) ; les flux RSS de Hype Machine (réservés aux abonnés).
-  - Un titre déjà dans la bibliothèque, même sous une autre version, n'est pas une nouveauté.
+```
+depots/<id>/titre.flac
+depots/<id>/fiche.json   facultative : artiste, titre, album, isrc, credits, famille,
+                         licence {version, acceptee_le}, declaration_ia
+```
 
-**Jugement des sources.** L'examen tire uniformément dans la fournée : il juge donc la source
-elle-même, avant le modèle. `radio rapport` donne le taux de « oui » à l'examen par source et
-par blog ou genre, avec son intervalle de Wilson. Une source qui reste nettement sous les
-autres après une vingtaine de votes est retirée ; une autre peut être essayée à sa place.
+`radio depots` (`radio/depots/accueil.py`) accueille chaque nouveau dossier :
+- **Un seul fichier audio**, au plus `taille_max_mo` (200 Mo), lisible par ffprobe, entre
+  `duree_min_s` et `duree_max_s` (60 s et 20 min), et pour un MP3 un débit d'au moins
+  `debit_mp3_min_kbps` (200 kbit/s).
+- **Les balises du fichier**, que la fiche remplace quand elle les donne : artiste et titre
+  obligatoires, album, ISRC (validé sur 12 caractères).
+- **La famille** : `decouvertes` par défaut, `nouveautes` si la fiche le dit.
+- **Pas de doublon** : un titre de même ISRC, ou de même clé de dédoublonnage (`socle/noms.py`),
+  déjà connu, bibliothèque comprise, est refusé.
+- **Pas d'IA déclarée** : une fiche qui déclare le titre généré par IA est refusée, comme une
+  déclaration qui n'est pas un booléen (`"true"` en texte : ambiguë, on ne la devine pas).
+- **Pas de copie en cours** : un dossier dont un fichier a bougé depuis moins de 10 min
+  (`ATTENTE_COPIE_S`) n'est pas jugé ; il le sera à la passe suivante. Un gros FLAC encore en
+  cours de copie paraîtrait illisible ou trop court, et serait refusé pour de bon. Le rapport le
+  compte « en cours de copie ».
 
-### 3.2 Favoris Hype Machine
+Un dépôt refusé part dans `depots/refuses/<id>/`, avec sa raison dans `raison.txt` ; il n'entre
+jamais en base. Un dépôt accepté devient un titre de provenance `depot`, noté par `gout`, puis
+publié ou effacé par `antenne` (§7.1). Son audio est effacé une fois publié ou écarté ; sa fiche
+reste dans son dossier, preuve de l'accord donné.
 
-`radio favoris` relit chaque semaine les favoris publics de Victor sur Hype Machine
-(`nouveautes.compte_favoris_hypem`, même API v2 que les nouveautés), retrouvés sur Deezer par la
-règle stricte de la bibliothèque. Ils prennent la provenance `favori` ; la bibliothèque garde la
-priorité.
-
-- **Plus des découvertes.** Un titre déjà aimé n'entre plus dans une fournée ni dans les
-  nouveautés ; un candidat qui devient favori en sort. Un favori retiré retourne à sa fournée,
-  ou est oublié.
-- **Mesure du goût.** `radio gout` publie la part des favoris que le modèle en service
-  retiendrait à la coupure des découvertes de la dernière fournée, et la part que le hasard en
-  retiendrait (93 % contre 88 % au 2026-11-22 ; les 53 % contre 33 % du 2026-10-02 étaient
-  mesurés à un autre seuil, celui du tiers retenu) : la part des découvertes notées à la coupure ou
-  au-dessus, et non la part retenue, que la règle d'un titre par artiste réduit. Elle ne décide
-  jamais d'une promotion.
-- **Pas à l'entraînement.** En exemples positifs, ils n'ont pas amélioré l'AUC d'examen (0,760
-  sans, 0,749 à 0,753 avec ; `recherches/2026-10-02-favoris-hypem.md`).
+**Jugement des familles.** L'examen tire uniformément dans chaque famille des dépôts en attente :
+il juge ce qui arrive, avant le modèle. `radio rapport` et la page `/suivi` donnent le taux de
+« oui » à l'examen par famille, avec son intervalle de Wilson.
 
 ## 4. Le goût (étapes 1 à 4)
 
 - **Positifs.** Les titres de la bibliothèque, pondérés par l'écoute (`1 + log(1 + écoutes)`,
   plafonné à 4), et les « oui » de leçon.
-- **Négatifs.** Les « non » de leçon, et les négatifs faibles de démarrage
-  (`config/negatives.toml`, curation sourcée dans `recherches/2026-09-24-negatifs-curation.md`)
-  au poids de 0,1.
+- **Négatifs.** Les « non » de leçon, et le fond : les dépôts sans vote, au poids `poids_fond`
+  (0,1), ce que la radio reçoit sans qu'on l'ait jugé, contre quoi la bibliothèque se détache.
+  Ils remplacent les négatifs faibles tirés de Deezer jusqu'au 2026-11-28, qui ne pesaient que
+  0,018 d'AUC (`recherches/2026-11-27-gout-references.md`). Avant le premier dépôt mesuré, il n'y a
+  pas de négatif : `gout` le dit, sans échouer, et aucun modèle n'est encore en service ; `tirage`
+  aussi, et la passe va jusqu'à `antenne`, qui fait tourner les repères.
+- **Note hors échantillon.** Un dépôt en attente est aussi un exemple du fond : noté par le modèle
+  qui l'a appris comme à rejeter, sa note baisserait. `renoter` le note donc en 5 plis sur
+  `titre_id` : la même recette d'entraînement, sans les dépôts de son pli. Un pli qui n'a plus de
+  négatif sans eux (au démarrage) est noté par le modèle en service, qui reste celui que l'examen
+  juge et que `notes.modele_id` nomme.
+- **Empreinte.** Les 30 s centrales du fichier lui-même, celui de Plex ou du dépôt
+  (`MODEL_TAG` `…/fichier-30s`) : le coût et la nature des extraits sur lesquels le modèle a été
+  réglé. Les empreintes d'extraits Deezer sont parties avec la base d'avant (migration 019).
 - **Poids des classes.** Chacune pèse 1 au total. C = 0,1. Les réglages ont été fixés sur les
   159 votes du banc.
 - **Signaux retirés.** Popularité, tags et proximité étaient au niveau du hasard (AUC 0,52 à 0,58).
@@ -214,26 +214,25 @@ priorité.
   sur un examen qui avait aussi servi au réglage, donc optimiste ; l'estimation propre, en
   validation croisée, est 0,727 (`recherches/2026-09-30-modele-audio-seul.md`). Sur l'examen
   d'aujourd'hui (60 votes), le modèle en service a 0,751 (`radio rapport`, 2026-11-22).
-- **Rétention.** Dans chaque fournée, découvertes et nouveautés ont chacune leur coupure : les
-  `retenus_decouvertes` et `retenus_nouveautes` mieux notées sont retenues (80 et 80). Ces effectifs
-  découlent de la grille d'antenne : ~70 entrées par semaine et par famille, plus les échecs
-  d'acquisition (`recherches/2026-10-02-cycle-de-vie.md` §3 à §5). Un candidat entré depuis dans
-  la bibliothèque n'est plus noté : ce n'est plus une découverte.
+- **Rétention.** Parmi les dépôts en attente, découvertes et nouveautés ont chacune leur coupure :
+  les `retenus_decouvertes` et `retenus_nouveautes` mieux notées sont retenues (80 et 80, ce que
+  la grille d'antenne absorbe par semaine, `recherches/2026-10-02-cycle-de-vie.md` §3 à §5). Avec
+  moins de dépôts, chaque titre reste plus longtemps et les repères comblent la grille.
 - **Plancher des nouveautés.** Au plus `retenus_nouveautes`, et jamais une nouveauté notée sous
   `plancher_nouveautes` (`config/editorial.toml`) : décision du 2026-10-19
   (`recherches/2026-10-19-plancher-nouveautes.md`) ; les nouveautés, peu nombreuses, passaient
   presque toutes. Une nouveauté sous le plancher ne prend pas la place de son artiste ; celles
   qu'il écarte sont comptées (`notes.sous_plancher`) une par artiste et dans la limite des places
-  restantes, ce que la fournée aurait retenu sans lui, dans le rapport de `gout` et de
-  `radio votes`. Tant qu'il écarte des titres, le plancher est la coupure de leçon de la famille.
+  restantes, ce que l'attente aurait retenu sans lui, dans le rapport de `gout` et de
+  `radio rapport`. Tant qu'il écarte des titres, le plancher est la coupure de leçon de la famille.
   Les découvertes n'ont pas de plancher. Quand le stock de nouveautés
   baisse, la grille réduit leur part d'antenne en proportion et la rend aux autres (§7.3).
-- **Un titre par artiste.** Une fournée retient au plus un titre par artiste, toutes familles
+- **Un titre par artiste.** L'attente retient au plus un titre par artiste, toutes familles
   confondues : son mieux noté (règle de Spotify Release Radar, « one song per artist per week »).
   **Un artiste n'a qu'un titre à l'antenne**, repos compris (un titre au repos revient au fond),
-  repères compris : décision de Victor du 2026-10-11, la variété d'abord. L'acquisition ne prend
-  pas un retenu dont l'artiste a déjà un titre à l'antenne ou prêt à publier : il attend que le
-  précédent soit sorti, comme BBC 6 Music enchaîne les singles d'un artiste au lieu de les
+  repères compris : décision de Victor du 2026-10-11, la variété d'abord. L'antenne ne publie
+  pas un retenu dont l'artiste a déjà un titre à l'antenne : il attend que le précédent soit
+  sorti, comme BBC 6 Music enchaîne les singles d'un artiste au lieu de les
   empiler. Faute d'artistes libres, il entre moins de titres ; le rapport compte les retenus en
   attente (`recherches/2026-10-02-programmation.md` §1 et §2 : FIP joue 2,8 titres par artiste et
   par an, Nova 1,6). La règle précédente, deux titres dont un au fond ou en repère, laissait 100
@@ -250,10 +249,10 @@ priorité.
 jusqu'au 2026-11-28 : les leçons n'améliorent presque plus le modèle et l'examen le juge,
 `recherches/2026-11-27-gout-references.md`).
 
-- **Examen.** Tirage uniforme dans chaque famille de la fournée, à parts égales (8 et 7,
-  dans un sens ou dans l'autre) : tiré sur toute la fournée, l'examen ne donnerait que 4 ou 5
-  votes par semaine aux nouveautés, et aucune source ne serait jugée avant des mois. Le verdict « retenu » au moment du
-  tirage est gardé. Ces votes jugent le modèle et ne servent jamais à l'entraîner.
+- **Examen.** Tirage uniforme dans chaque famille des dépôts en attente, à parts égales (8 et 7,
+  dans un sens ou dans l'autre) : une famille peu fournie reçoit quand même ses votes. Le verdict
+  « retenu » au moment du tirage est gardé. Ces votes jugent le modèle et ne servent jamais à
+  l'entraîner. Une semaine sans dépôt noté, il n'y a pas de tirage, et ce n'est pas une panne.
 - **Leçon.** Les titres les plus proches de la coupure de leur famille, un par artiste, jamais d'un artiste déjà
   tiré à l'examen : le modèle candidat l'aurait vu et pas celui en service. Ces votes entraînent
   le modèle, avec un gain décroissant : AUC 0,76 sans vote, 0,79 avec 50, 0,82 avec 99. Une
@@ -264,80 +263,27 @@ jusqu'au 2026-11-28 : les leçons n'améliorent presque plus le modèle et l'exa
 
 La page de vote (FastAPI derrière Cloudflare Access) est en service depuis le
 2026-10-01 sur `votes.aubesonore.fr`. Chaque passe tire une nouvelle sélection après `gout`.
-La page `/semaine` relit les votes de la sélection en cours, avec leur extrait, et permet de
+La page fait écouter le fichier local du titre (celui du dépôt tant qu'il attend, sinon la copie
+d'antenne), jamais un fichier hors de ces deux dossiers. La page `/semaine` relit les votes de la
+sélection en cours, avec leur écoute, et permet de
 corriger un geste malheureux jusqu'à la passe suivante : `gout` apprend alors le vote corrigé,
 puis la nouvelle sélection le fige. Une correction garde l'heure du premier vote, pour que la
 fenêtre d'examen ne bouge pas. Tant qu'un bulletin attend, aucune sélection n'est tirée : un vote
-déjà appris reste corrigeable d'une passe à l'autre. `gout` réentraîne donc quand l'empreinte
-des votes (titre, examen ou leçon, réponse ; « passer » exclu) diffère de celle que le dernier
-modèle a vue (`params.votes_digest`), et non quand leur nombre change : une correction le laisse
-tel quel.
+déjà appris reste corrigeable d'une passe à l'autre. `gout` réentraîne donc quand l'empreinte de
+ses exemples diffère de celle que le dernier modèle a vue (`params.votes_digest`) : les votes
+(titre, examen ou leçon, réponse ; « passer » exclu) et les dépôts mesurés, le fond. Une correction
+de vote la change, alors que le nombre de votes ne bouge pas.
 
-## 5. Acquisition (étape 5)
+## 5. Plus d'acquisition
 
-**Arrêtée le 2026-11-28.** `radio telechargement` ne fait plus partie de `radio-passe`.
-- **Pourquoi.** Télécharger sur Soulseek est une reproduction sans l'accord des producteurs (L213-1 CPI, puni par L335-4), que le dossier soit partagé ou non. L'exception de copie privée exige une source licite (L211-3 2°), et la copie d'une radio n'est pas privée. AubeSonore doit être en règle pour devenir une association qui paie ses licences.
-- **La suite.** Le circuit qui la remplace note ce que la radio reçoit légalement, promos et achats, déposé dans un dossier d'arrivée. Jusqu'à son arrivée, l'antenne tourne sur ce qu'elle a déjà, et `radio bilan` n'exige plus de titre neuf publié dans la semaine.
-- **Ce qui suit dans cette section** décrit le téléchargement tel qu'il était, en attendant sa suppression du code.
+`radio telechargement` et Sockseek ont été retirés le 2026-11-28 (§3) : rien n'est téléchargé.
+Le contrôle d'un fichier (débit du flux audio, `stream=bit_rate`, que ffprobe donne aussi pour un
+VBR, et non celui du fichier, qu'une pochette intégrée gonfle) se fait à l'accueil du dépôt (§3.1).
+ffprobe, ffmpeg et rsgain ont 300 s par fichier ; au-delà, c'est un échec du fichier (`ToolError`).
+Le téléchargement tel qu'il était est décrit dans l'historique git de ce document et dans
+`recherches/2026-09-30-acquisition-publication-observabilite.md`.
 
-Justification des choix : `recherches/2026-09-30-acquisition-publication-observabilite.md` §1 et
-§2.
-
-1. **Entrée.** Les titres retenus pas encore acquis, la dernière fournée d'abord (une nouveauté
-   vieillit), puis par note, au plus `max_par_passe` (160 : les deux familles d'une fournée ;
-   un plafond, que le plancher des nouveautés laisse souvent sous-employé, §4), écrits en CSV
-   (Artist, Title, Length).
-   Un titre voté « non » (examen ou leçon) n'est jamais acquis.
-2. **Sockseek 3.0.5** (binaire figé dans `~/.local/bin`, extrait de l'archive de release
-   `sockseek_3.0.5_linux-x64.tar.gz` ; sha256 du binaire extrait :
-   `ebbf1781b96a712d23c4a61393d474ebe4507b069c21260ba72c8182c747e053`) sur un
-   **compte Soulseek dédié à la radio** (`SOULSEEK_USER`, `SOULSEEK_PASSWORD`). Le compte de slskd est interdit : il éjecterait slskd et les deux Lidarr.
-   - Options : `--format mp3,flac --pref-format mp3 --length-tol 3 --name-format {uri}`, avec
-     l'id Deezer en colonne URI du CSV : chaque fichier porte l'id du titre demandé.
-   - Le mot de passe passe par un fichier de config en 0600, jamais par la ligne de commande.
-     Ce fichier est écrit sur tmpfs, dans le `RuntimeDirectory=` de `radio-passe` (exporté en
-     `$RUNTIME_DIRECTORY`, 0700), que systemd supprime à l'arrêt de l'unité, même tuée au délai
-     (`systemd.exec(5)`, vérifié sur une unité transitoire). À la main, il va dans
-     `$XDG_RUNTIME_DIR`, effacé en fin de commande.
-   - Une recherche à la fois, au plus 10 recherches par 220 s.
-   - Le pipeline lit `_index.csv` : les échecs sont comptés par raison et ne sont pas relancés
-     avant la passe suivante. Après `tentatives_max` tentatives (3), un titre n'est plus retenté.
-   - **Panne de Sockseek.** Codes de sortie au tag v3.0.5 (`Sockseek.Cli/Program.cs`) : 0 tout
-     réussi, 1 au moins un échec, 2 erreur d'usage, 130 annulé. L'index est réécrit à chaque titre
-     terminé (`M3uEditor.Update`). Un code autre que 0 ou 1, ou l'absence d'index (connexion
-     refusée, compte banni), fait échouer l'étape sans enregistrer aucune tentative. Un titre
-     absent d'un index partiel (Sockseek interrompu) n'est pas une tentative : il est compté
-     « non tenté » et l'étape échoue.
-   - **Sockseek bloqué.** Il est arrêté au double du temps que le rythme de recherche impose à la
-     liste, plus 30 min (`time_limit`, ~2 h 30 pour 160 titres) : les titres terminés sont gardés,
-     les autres comptés « non tentés », le journal nomme le délai. ffprobe, fpcalc, ffmpeg et
-     rsgain ont 300 s par fichier ; au-delà, c'est un échec du fichier (`ToolError`). Sans ces
-     délais, un outil bloqué gelait la passe jusqu'à ses 12 h.
-   - La sortie de Sockseek, qui détaille chaque tentative, va dans `data/acquisition/sockseek.log`,
-     réécrit à chaque passe, et non dans le journal : l'issue de chaque titre est en base et
-     résumée dans le rapport. Sous systemd, le journal n'ajoute plus sa propre heure aux lignes.
-   - Le dossier de la passe (`data/acquisition/<date>/`) est supprimé à la fin, même sur
-     exception ; pas si systemd tue le processus (délai de 12 h), car Python n'exécute alors pas
-     son `finally`.
-3. **Contrôle de chaque fichier.** Il est rejeté, compté et supprimé s'il échoue à l'un de ces
-   points :
-   - `ffprobe` : codec MP3 ou FLAC, durée à ±3 s de Deezer, et pour un MP3 un débit moyen
-     ≥ 200 kbit/s (un V0 tourne autour de 220–260 ; à revoir sur les premiers fichiers réels).
-     C'est le débit du flux audio (`stream=bit_rate`, que ffprobe donne aussi pour un VBR), pas
-     celui du fichier, qu'une pochette intégrée gonfle : mesuré sur un MP3 à 128 kbit/s avec une
-     image de 1000 × 1000, le débit du fichier dépassait le seuil ;
-   - **Chromaprint** : `fpcalc -raw` sur le fichier et sur l'extrait Deezer. Le taux de bits
-     identiques au meilleur décalage doit être ≥ 0,70. La mesure a donné 0 erreur sur 38 + 1 406
-     paires ; la durée seule laissait passer un autre titre du même artiste pour 18 fichiers sur 38.
-4. **Pas de YouTube.** Un titre introuvable reste un échec compté, et on retente à la passe
-   suivante.
-5. **Tentatives minimales.** Le taux de fichiers prêts n'est jugé qu'à partir de `tentatives_min_pour_taux`
-   tentatives (`config/editorial.toml`, 20).
-6. **Le port d'écoute de Sockseek reste fermé** tant qu'un taux d'échec ne justifie pas de
-   l'ouvrir (premier essai, 2026-09-30 : 10 retenus sur 10 prêts, identité Chromaprint de 0,925 à
-   0,982).
-
-## 6. Préparation (étape 6)
+## 6. Préparation (étape 5, à la publication)
 
 - **Conversion.** Tout ce qui n'est pas du MP3 (FLAC, AAC, OGG…) passe en MP3 V0 :
   `ffmpeg -af aresample=resampler=soxr:osr=44100 -c:a libmp3lame -q:a 0`. Un MP3 n'est jamais
@@ -364,23 +310,17 @@ Justification des choix : `recherches/2026-09-30-acquisition-publication-observa
   `crossfade` × 1,5, 3 s (`Annotations.php`, `Queue::addDurationToTime`, 0.23.8) : la grille suit
   la file, qui choisit l'heure de chaque titre, et une heure joue ~14 s de plus que prévu, ce
   que ses titres de fin absorbent.
-- **Balises** (ffmpeg, qui remplace toutes les balises d'origine) : artiste et titre Deezer,
-  commentaire `deezer:<id>`, ISRC, album et pochette (`album.cover_xl`, 1000 × 1000) lus sur
-  `/track/<id>` (la licence de ces pochettes reste à régulariser, `docs/vision.md` §2.5 à la
-  racine du dépôt) : l'id exact donne le bon album, là où la recherche native d'AzuraCast
-  (MusicBrainz par artiste et titre) prend le premier venu. La lecture de `/track/<id>` qui donne
-  l'extrait frais du contrôle d'identité donne aussi l'album : une seule requête par fichier. La
-  pochette est un flux image intégré en APIC (ffmpeg-formats, muxer mp3) ; `-map 0:a:0` seul la
-  perdait. Une pochette refusée par Deezer ne rejette pas un fichier dont l'identité est
-  prouvée : il est préparé sans pochette et compté « sans pochette ». Fichier prêt :
-  `data/antenne/<id Deezer>.mp3`. Un échec de ffmpeg ou de rsgain ne laisse aucun fichier
-  temporaire.
+- **Balises** (ffmpeg, qui remplace toutes les balises d'origine) : artiste, titre, album et ISRC
+  du titre en base, venus de la fiche ou des balises du fichier source, et sa pochette intégrée,
+  reprise telle quelle. La pochette est un flux image intégré en APIC (ffmpeg-formats, muxer
+  mp3) ; `-map 0:a:0` seul la perdait. Un fichier sans pochette est préparé sans, et compté. Un
+  échec de ffmpeg ou de rsgain ne laisse aucun fichier temporaire.
 - **Repères.** Des titres de la bibliothèque Plex, copiés sans jamais y écrire, préparés de la
-  même façon et étiquetés `repère` dans la base. Leur stock suit leur part de la grille, un sixième
-  (`editorial.toml`, `[grille.categories.reperes]`).
-  Le chemin du fichier vient de Plex (`Media/Part`) ; un chemin hors de `/media/plex/Musique`
-  n'est jamais lu. Un repère qui échoue (outil, Deezer) est sauté, compté et nommé, sans faire
-  échouer l'étape : un autre sera tiré à la passe suivante.
+  même façon, avec les balises et la pochette du fichier Plex, et rangés en catégorie `reperes`.
+  Leur stock suit leur part de la grille, un sixième (`editorial.toml`,
+  `[grille.categories.reperes]`). Le chemin du fichier vient de Plex (`Media/Part`) ; un chemin
+  hors de `/media/plex/Musique` n'est jamais lu. Un repère qui échoue est sauté, compté et nommé,
+  sans faire échouer l'étape : un autre sera tiré à la passe suivante.
 
 ## 7. Antenne (étape 7)
 
@@ -390,15 +330,18 @@ Chaque titre suit un cycle de vie (`recherches/2026-10-02-cycle-de-vie.md` §3 e
 sourcées dans `recherches/2026-10-02-rotation-radio.md`). Il sort par âge, jamais par score : le
 score choisit seulement qui est promu. La passe hebdomadaire applique ces règles dans l'ordre :
 
-- **Entrées.** Tout ce qui a été acquis est publié, dans la catégorie de sa famille :
-  `nouveautes` (Hype Machine, Deezer éditorial) ou `decouvertes` (voisins). Une découverte passe
-  à « publiée » dans la transaction de son entrée : sortie ensuite, elle n'est jamais republiée.
-  Tout titre téléchargé, nouveautés comprises, porte dans `antenne.provenance` la valeur
-  `telecharge`, qui ne change jamais. Un repère, titre de la bibliothèque,
-  y vaut `repere`. La catégorie, elle, suit le cycle de vie, et `radio bilan` compte toutes les
-  découvertes publiées, nouveautés comprises.
+- **Entrées.** Tout dépôt retenu, jamais voté « non », dont l'artiste n'a pas déjà un titre à
+  l'antenne, est préparé (§6) et publié dans la catégorie de sa famille, `nouveautes` ou
+  `decouvertes`. Son audio est alors effacé (`titres.file` vide) : sorti ensuite, il n'est jamais
+  republié. Un dépôt non retenu n'est effacé que s'il a été jugé : noté sous le plancher de sa
+  famille, ou en attente depuis plus de `attente_max_semaines` (6, `editorial.toml`). Un dépôt
+  gardé seulement par le quota de sa famille ou par un autre titre de son artiste (le reste d'un
+  EP) attend, et se renote chaque semaine. Jamais tant qu'un bulletin l'attend, ni tant qu'il est
+  dans la dernière sélection, que `/semaine` fait réécouter jusqu'au tirage suivant. Un repère,
+  titre de la bibliothèque, entre en catégorie `reperes`. La catégorie suit ensuite le cycle de
+  vie.
 - **Votes « non ».** Un titre voté « non » sort à la passe suivante, quelle que soit sa catégorie.
-  Un fichier prêt voté « non » n'est jamais publié. Un repère voté « non » n'est jamais tiré.
+  Un dépôt en attente voté « non » n'est jamais publié. Un repère voté « non » n'est jamais tiré.
 - **Un titre par artiste.** Un artiste à plusieurs titres n'en garde qu'un : un « oui » d'abord,
   puis un titre en nouveautés ou découvertes, puis la note du modèle, puis le plus récent. Les
   autres sortent ; un repère sorti n'est pas tiré de nouveau avant 12 semaines. À la première passe, le
@@ -442,7 +385,8 @@ Justification : `recherches/…-observabilite.md` §3.
   dossier.
 - **Retrait.** `PUT /station/1/files/batch` avec `do=delete`.
 - **Interdit.** Jamais de `PUT /file/{id}` : il réécrit et supprime les balises.
-- **ISRC.** L'ISRC de `/track/<id>`, quand Deezer en a un bien formé (ISO 3901), est écrit en
+- **ISRC.** L'ISRC du titre, venu de la fiche du dépôt ou des balises du fichier quand il est bien
+  formé (ISO 3901, 12 caractères), est écrit en
   trame ID3 `TSRC` (`-metadata TSRC=…` ; `-metadata ISRC=…` donnerait une trame libre `TXXX`).
   AzuraCast lit les balises avec getID3, qui range `TSRC` sous `isrc` (`PhpReader`,
   `MetadataTags::Isrc`, `StationMedia` : vérifié dans le conteneur le 2026-10-04) ; le titre en
@@ -586,20 +530,16 @@ par `$INVOCATION_ID` de systemd, y compris quand elle échoue : la ligne porte a
 message de la commande, ou seulement le type d'une exception imprévue, dont le texte peut
 contenir une URL signée). `radio rapport` affiche le dernier rapport de chaque étape.
 
-**Suivi des sources** (`radio/votes/suivi.py`), dans `radio rapport`, sur la page `/suivi` de la
+**Suivi des dépôts** (`radio/votes/suivi.py`), dans `radio rapport`, sur la page `/suivi` de la
 page de vote :
 
-- le parcours de chaque source, et de chaque genre Deezer, dans la dernière fournée : candidats,
-  retenus, prêts, échecs d'acquisition, à l'antenne ;
-- le taux de « oui » à l'examen par source, genre et blog, avec son intervalle de Wilson ;
-- les points à ajuster, chacun avec sa règle : une source dont l'intervalle reste sous le taux
-  du reste après 20 votes d'examen (§3.1), un genre ou une source qui n'a rien apporté de neuf
-  à la dernière fournée, une source dont la moitié des retenus reste introuvable sur Soulseek
-  (dès 10 tentatives). `radio nouveautes` compte aussi les titres « déjà vus » par source : une
-  sélection qui ne se renouvelle pas.
+- le parcours de chaque famille : dépôts accueillis, notés, retenus, à l'antenne ;
+- le taux de « oui » à l'examen par famille, avec son intervalle de Wilson ;
+- les points à ajuster, chacun avec sa règle : une famille dont l'intervalle reste sous le taux de
+  l'autre après 20 votes d'examen.
 
-Seuils, par étape : taux d'acquisition au-dessus de `taux_reussite_min` dès
-`tentatives_min_pour_taux` tentatives (`editorial.toml`) ; aucune erreur à l'antenne.
+Seuil : aucune erreur à l'antenne. Les refus de dépôts sont comptés par raison dans le rapport de
+`depots`.
 
 `nouveautes`, `favoris`, `mesures` et `grille` sont préfixées de `-` dans l'unité : une source en
 panne n'arrête pas la passe. La dernière étape, `radio bilan`, juge la passe entière : une étape en
@@ -659,7 +599,7 @@ le dernier passage.
 
 | Quand | Unité systemd utilisateur | Ce qui se passe |
 |---|---|---|
-| dimanche 03:00 | `radio-passe` | `bibliotheque`, `decouverte`, `nouveautes`, `favoris`, `empreintes`, `gout`, `tirage`, `antenne`, `mesures`, `grille --aujourdhui`, `bilan` ; bornée à 12 h |
+| dimanche 03:00 | `radio-passe` | `bibliotheque`, `depots`, `empreintes`, `gout`, `tirage`, `antenne`, `mesures`, `grille --aujourdhui`, `bilan` ; bornée à 12 h |
 | chaque jour 23:00 | `radio-grille` | grille du lendemain dans les 24 playlists horaires du jour |
 | chaque jour 04:30 | `radio-sauvegarde` | copie de `data/radio.db` (API de sauvegarde SQLite, `integrity_check` vérifié avant d'entrer dans son jour : une copie refusée ne laisse rien) et de `data/models/` dans `RADIO_BACKUP_DIR` (`/media/plex/.backups/radio`, autre disque physique), 14 jours gardés |
 | en continu | `radio-page-votes` | page de vote, `127.0.0.1:8040`, publiée sur `votes.aubesonore.fr` |
@@ -667,7 +607,7 @@ le dernier passage.
 
 - Pannes : §8.2.
 - **Une commande à la fois.** Les commandes qui écrivent la base (les étapes de la passe,
-  `grille`, `negatifs`), sous systemd comme à la main, prennent un verrou `flock(2)` sur
+  `grille`), sous systemd comme à la main, prennent un verrou `flock(2)` sur
   `data/radio.lock` et attendent qu'il soit libre, ce que le journal signale : un timer
   `Persistent=true` qui rattrape son heure au démarrage pendant la passe passe entre deux de ses
   étapes au lieu d'écrire en même temps. Attendre plutôt que sauter : une grille sautée laisserait
@@ -688,19 +628,34 @@ Le reste est dans `config/editorial.toml`.
 
 **Installer les unités** : `azuracast/RUNBOOK.md` (le linger en tête, les unités en « 2. Pipeline »).
 
-**Partir d'une base vide**, quand il n'y a pas de copie à restaurer. `negatifs` n'est pas
-dans la passe hebdomadaire : il se lance une fois, avant le premier `gout`, qui exige des
-négatifs mesurés.
+**Partir d'une base vide**, quand il n'y a pas de copie à restaurer. Le premier modèle attend le
+premier dépôt mesuré, son fond (§4) : d'ici là, `gout` et `tirage` le disent sans échouer, et
+l'antenne tourne sur ses repères.
 
 ```bash
 .venv/bin/radio bibliotheque
-.venv/bin/radio negatifs
-.venv/bin/radio decouverte
-nice .venv/bin/radio empreintes   # environ 3 s par titre : des heures
+nice .venv/bin/radio empreintes   # environ 3 s par titre : des heures pour la bibliothèque
+.venv/bin/radio depots            # après le premier dépôt dans RADIO_DEPOTS_DIR
+.venv/bin/radio empreintes
 .venv/bin/radio gout
 ```
 
 La passe hebdomadaire prend ensuite le relais.
+
+**Passer au nouveau circuit (une fois, 2026-11-28)**, sur le serveur, dans cet ordre :
+
+1. `.venv/bin/radio sauvegarde` : l'ancienne base, indexée par Deezer, reste dans les
+   sauvegardes.
+2. Victor vide les dossiers `antenne/` et `repos/` dans le gestionnaire de médias d'AzuraCast :
+   les fichiers qui y sont venaient de l'ancien circuit, et le pipeline ne supprime jamais un
+   fichier qu'il ne connaît pas (§2).
+3. Le déploiement applique la migration 019 (base neuve) au premier démarrage d'une commande.
+4. `.venv/bin/radio bibliotheque`, puis `nice .venv/bin/radio empreintes` (des heures pour la
+   bibliothèque) ; la passe suivante tire les premiers repères.
+
+**Déposer un titre à la main** (en attendant la page « Proposer un titre » du site) : un dossier
+par titre dans `RADIO_DEPOTS_DIR` sur le serveur, avec le fichier et, au besoin, sa `fiche.json`
+(§3.1), par `rsync` ou `scp`. Seul un titre dont l'artiste a donné son accord y entre.
 
 **Publier la page de vote** (tableau de bord Cloudflare Zero Trust, dans cet ordre) :
 
@@ -713,8 +668,6 @@ La passe hebdomadaire prend ensuite le relais.
 
 **Actions de Victor**
 
-- Plus tard, si les mesures le justifient : ouvrir sur la box le port d'écoute de Sockseek
-  (49998/TCP), ce qui demande aussi une règle `ufw` sur l'hôte.
 - Vérifier que la box ne redirige pas le port 5030 : l'interface de slskd est publiée sur
   toutes les interfaces de la machine, et Docker contourne `ufw`.
 
@@ -723,6 +676,6 @@ La passe hebdomadaire prend ensuite le relais.
 - Le site d'écoute, pièce `site/` du même dépôt (`docs/vision.md` à la racine).
 - Les likes du site comme signal : cela couplerait le site et le pipeline.
 - La sauvegarde des médias de l'antenne, qui n'est pas faite ici : depuis le 2026-10-03, une
-  tâche de l'hôte les sauvegarde avec restic (`azuracast/RUNBOOK.md`), car ils ne se
-  retéléchargent pas à l'identique. La base du pipeline est sauvegardée chaque jour (§9) : les
+  tâche de l'hôte les sauvegarde avec restic (`azuracast/RUNBOOK.md`), car un dépôt publié n'a
+  plus d'autre copie. La base du pipeline est sauvegardée chaque jour (§9) : les
   votes ne se reconstituent pas.

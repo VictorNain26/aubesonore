@@ -4,7 +4,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,7 +26,6 @@ class Settings(BaseSettings):
     plex_music_section: str | None = None
     # Seule racine dont on accepte les chemins de section renvoyés par Plex.
     plex_music_root: Path = Path("/media/plex/Musique")
-    lastfm_api_key: SecretStr | None = Field(default=None, repr=False)
     data_dir: Path = Field(default=REPO_ROOT / "data", validation_alias="RADIO_DATA_DIR")
     # Copie quotidienne de la base, sur un autre disque physique que data_dir.
     backup_dir: Path | None = Field(default=None, validation_alias="RADIO_BACKUP_DIR")
@@ -45,18 +44,12 @@ class Settings(BaseSettings):
         default=None, pattern=r"^[a-z0-9-]+\.cloudflareaccess\.com$"
     )
     cf_access_aud: str | None = None
-    # Compte Soulseek propre à la radio : celui de slskd l'éjecterait, et les deux Lidarr avec.
-    soulseek_user: str | None = None
-    soulseek_password: SecretStr | None = Field(default=None, repr=False)
-    # Config Sockseek (mot de passe) sur tmpfs : le `RuntimeDirectory=` de l'unité systemd,
-    # supprimé à l'arrêt du service même tué ; à la main, le `$XDG_RUNTIME_DIR` de la session.
-    runtime_dir: Path | None = Field(
-        default=None, validation_alias=AliasChoices("RUNTIME_DIRECTORY", "XDG_RUNTIME_DIR")
-    )
+    # Les dépôts reçus avec l'accord de leurs artistes, un dossier par dépôt (docs/conception.md
+    # §3) ; par défaut `<data_dir>/depots`.
+    depots_dir: Path | None = Field(default=None, validation_alias="RADIO_DEPOTS_DIR")
     azuracast_url: str = "http://127.0.0.1:8080"
     azuracast_api_key: SecretStr | None = Field(default=None, repr=False)
     azuracast_station_id: int = 1
-    sockseek_bin: Path = Path("~/.local/bin/sockseek").expanduser()
     rsgain_bin: Path = Path("~/.local/bin/rsgain").expanduser()
     # Courriel d'alerte d'une unité en échec (`radio alerte`), par le relais SMTP du site.
     smtp_host: str | None = None
@@ -71,6 +64,10 @@ class Settings(BaseSettings):
         return self.data_dir / "radio.db"
 
     @property
+    def dossier_depots(self) -> Path:
+        return self.depots_dir or self.data_dir / "depots"
+
+    @property
     def dossier_modeles(self) -> Path:
         """Les modèles que `gout` entraîne, à part des poids MTG de models_dir."""
         return self.data_dir / "models"
@@ -80,37 +77,15 @@ class Settings(BaseSettings):
         return self.models_dir / "discogs-effnet-bs64-1.pb"
 
 
-class BibliothequeConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    ecart_duree_s: int = Field(default=3, ge=0, le=10)
-
-
-class DecouverteConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    graines_par_fournee: int = Field(default=15, ge=1, le=200)
-    repos_graine_jours: int = Field(default=30, ge=0, le=365)
-    titres_par_voisin: int = Field(default=10, ge=1, le=100)
-    similaires_lastfm: int = Field(default=100, ge=1, le=250)
-
-
-class NouveautesConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    pages_hypem: int = Field(default=3, ge=0, le=5)
-    deezer_editorial: dict[str, int] = Field(
-        default_factory=lambda: {"alternative": 85, "electro": 106}
-    )
-    titres_par_album: int = Field(default=3, ge=1, le=20)
-    compte_favoris_hypem: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
-
-
 class GoutConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     c: float = Field(default=0.1, gt=0)
-    poids_negatifs_faibles: float = Field(default=0.1, ge=0, le=1)
+    poids_fond: float = Field(default=0.1, ge=0, le=1)
     retenus_decouvertes: int = Field(default=80, ge=1)
     retenus_nouveautes: int = Field(default=80, ge=1)
     plancher_nouveautes: float = Field(default=0.0, ge=0, le=1)
     fenetre_examen: int = Field(default=60, ge=10, le=1000)
+    attente_max_semaines: int = Field(default=6, ge=1)
 
     @property
     def retenus(self) -> dict[str, int]:
@@ -121,16 +96,12 @@ class GoutConfig(BaseModel):
         return {"decouvertes": 0.0, "nouveautes": self.plancher_nouveautes}
 
 
-class TelechargementConfig(BaseModel):
+class DepotsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    max_par_passe: int = Field(default=160, ge=1, le=5000)
-    tentatives_max: int = Field(default=3, ge=1, le=20)
     debit_mp3_min_kbps: int = Field(default=200, ge=96, le=320)
-    seuil_identite: float = Field(default=0.70, gt=0.5, lt=1)
-    recherches_par_fenetre: int = Field(default=10, ge=1, le=34)
-    fenetre_recherches_s: int = Field(default=220, ge=60)
-    taux_reussite_min: float = Field(default=0.2, ge=0, le=1)
-    tentatives_min_pour_taux: int = Field(default=20, ge=1)
+    duree_min_s: int = Field(default=60, ge=1)
+    duree_max_s: int = Field(default=1200, ge=60)
+    taille_max_mo: int = Field(default=200, ge=1, le=2000)
 
 
 class AntenneConfig(BaseModel):
@@ -228,11 +199,8 @@ class SauvegardeConfig(BaseModel):
 
 class Editorial(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    bibliotheque: BibliothequeConfig = BibliothequeConfig()
-    decouverte: DecouverteConfig = DecouverteConfig()
-    nouveautes: NouveautesConfig = NouveautesConfig()
     gout: GoutConfig = GoutConfig()
-    telechargement: TelechargementConfig = TelechargementConfig()
+    depots: DepotsConfig = DepotsConfig()
     antenne: AntenneConfig = AntenneConfig()
     grille: GrilleConfig = GrilleConfig()
     votes: VotesConfig = VotesConfig()

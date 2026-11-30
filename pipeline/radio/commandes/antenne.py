@@ -7,26 +7,15 @@ import numpy as np
 
 from radio.antenne.publication import tenir_antenne
 from radio.commandes import commun
-from radio.commandes.commun import (
-    _db,
-    _echo,
-    _editorial,
-    _fail,
-    _n,
-    _record,
-    _stage,
-    _unavailable,
-    app,
-)
+from radio.commandes.commun import _db, _echo, _editorial, _fail, _n, _record, _stage, app
 from radio.sources.azuracast import AzuracastClient, AzuracastUnavailable
-from radio.sources.deezer import DeezerClient, DeezerUnavailable
 
 
 @app.command("antenne")
 @_stage("antenne")
 def antenne() -> None:
-    """Publie les titres prêts, fait vivre chaque titre (fin de séjour, promotion, repos,
-    péremption) et fait tourner les repères."""
+    """Publie les dépôts retenus, efface les autres, fait vivre chaque titre (fin de séjour,
+    promotion, repos, péremption) et fait tourner les repères de la bibliothèque."""
     settings = commun._settings()
     editorial = _editorial(settings)
     if settings.azuracast_api_key is None:
@@ -41,24 +30,24 @@ def antenne() -> None:
             rep = tenir_antenne(
                 conn,
                 station,
-                DeezerClient(),
                 editorial.antenne,
                 editorial.grille,
                 PurePosixPath(settings.plex_music_root),
                 settings.rsgain_bin,
                 np.random.default_rng(),
                 datetime.now(UTC),
+                gout=editorial.gout,
             )
         except AzuracastUnavailable as e:
             _fail(f"AzuraCast indisponible ({e}) : le travail fait est gardé", 1)
-        except DeezerUnavailable as e:
-            _fail(_unavailable(e), 1)
         _record(
             conn,
             "antenne",
             not rep.errors,
             {
                 "publiés": rep.n_published,
+                "en attente, artiste déjà à l'antenne": rep.n_waiting_artist,
+                "non retenus effacés": rep.n_dropped,
                 "repères": rep.n_references,
                 "repères sans pochette": rep.n_references_no_cover,
                 "repères sautés": len(rep.skipped_references),
@@ -72,7 +61,6 @@ def antenne() -> None:
                 "périmés": rep.n_expired,
                 "repères sortis": rep.n_references_out,
                 "repères écartés, artiste déjà à l'antenne": rep.n_references_artist_full,
-                "repères écartés, artiste inconnu": rep.n_references_no_artist,
                 "oubliés": rep.n_forgotten,
                 "inconnus": rep.n_unknown,
                 "à l'antenne": rep.n_total,
@@ -83,6 +71,8 @@ def antenne() -> None:
         [
             f"Antenne : {_n(rep.n_total)} titres ({_n(rep.n_published)} publiés, "
             f"{_n(rep.n_references)} repères ajoutés, {_n(rep.n_references_out)} sortis)",
+            f"  dépôts : {_n(rep.n_published)} publiés, {_n(rep.n_waiting_artist)} en attente "
+            f"(artiste déjà à l'antenne), {_n(rep.n_dropped)} non retenus effacés",
             f"  votés « non » écartés : {_n(rep.n_voted_out)}",
             f"  titres en trop d'un artiste sortis : {_n(rep.n_artist_doubles)}",
             f"  fin du premier séjour : {_n(rep.n_promoted)} promus au repos, "
@@ -93,9 +83,7 @@ def antenne() -> None:
             f"  réalignement : {_n(rep.n_forgotten)} disparus d'AzuraCast oubliés, "
             f"{_n(rep.n_unknown)} fichiers inconnus dans antenne/ et repos/",
             f"  repères sans pochette : {_n(rep.n_references_no_cover)}",
-            f"  repères écartés, artiste déjà à l'antenne : "
-            f"{_n(rep.n_references_artist_full)}, artiste inconnu : "
-            f"{_n(rep.n_references_no_artist)}",
+            f"  repères écartés, artiste déjà à l'antenne : {_n(rep.n_references_artist_full)}",
             *(f"  sauté : {s}" for s in rep.skipped_references),
             *(f"  erreur : {e}" for e in rep.errors),
         ]

@@ -316,7 +316,7 @@ ligne.
 | Pièce | Rôle | Possède (seule à écrire) | Lit |
 |---|---|---|---|
 | `azuracast/` | diffuser | l'antenne : médias et leurs métadonnées, playlists, historique de diffusion | — |
-| `pipeline/` | choisir ce qui passe | le goût (modèle, votes, candidats) et la bibliothèque d'antenne, qu'il publie par l'API d'AzuraCast avec l'ISRC de chaque titre | Plex (lecture seule), Deezer, Last.fm, Hype Machine, Soulseek |
+| `pipeline/` | choisir ce qui passe | le goût (modèle, votes, notes des dépôts) et la bibliothèque d'antenne, qu'il publie par l'API d'AzuraCast avec l'ISRC de chaque titre | Plex, section « Musique » (lecture seule) ; le dossier `depots/`, les titres reçus avec l'accord de leurs artistes |
 | `site/` | l'expérience de l'auditeur | comptes, titres gardés, identité des artistes joués, ce que les sources en direct disent d'un artiste (portrait, ouverture de Wikipédia), journal de diffusion | AzuraCast (lecture seule), Deezer (liens d'écoute de la page de partage), MusicBrainz (identifier un titre joué), Wikipédia, Wikimedia Commons, le schéma `musilogy` |
 | `musilogy/` | ce qui se sait d'un artiste, hors ligne | ses tables, produites depuis des sources épinglées et datées, et le schéma `musilogy` de la base du site, qu'il remplace en bloc à chaque `musilogy load` | dumps MusicBrainz et Discogs, relevés MusicBrainz, ListenBrainz et Wikidata |
 
@@ -324,7 +324,7 @@ ligne.
 
 ```
  Plex ──lecture──► pipeline ──API : fichier + ISRC──► AzuraCast ──flux MP3──► auditeur
-                       ▲                                   │
+ depots/ ─────────────►▲                                   │
          votes de Victor (page privée)       now-playing (ISRC compris), historique
                                                            ▼
  dumps et relevés                                        site ◄──── auditeur
@@ -337,6 +337,7 @@ ligne.
 | Entre | Contrat | Où il est écrit |
 |---|---|---|
 | pipeline → AzuraCast | API AzuraCast, dossier `antenne/` ; l'ISRC de chaque titre écrit dans le fichier (trame ID3 `TSRC`), qu'AzuraCast range dans le champ `isrc` du média ; jamais de `PUT /file/{id}`, qui réécrit et supprime les balises | `pipeline/docs/conception.md` §6 et §7.2 |
+| dépôts → pipeline | le dossier `depots/<id>/` : un fichier audio et sa `fiche.json` (artiste, titre, ISRC, famille, licence acceptée et sa date, déclaration IA) ; le pipeline seul y lit, le dépose et l'efface ; un refus part dans `depots/refuses/<id>/` avec sa raison. Aujourd'hui rempli à la main ; demain par la page « Proposer un titre » du site, seul lien permis entre le site et le pipeline | `pipeline/docs/conception.md` §3 |
 | site ← AzuraCast | now-playing en lecture, dont `song.isrc` | `site/apps/backend/src/services/nowPlaying.ts` |
 | site ← musilogy | les fonctions SQL de `musilogy/src/musilogy/pg/90_*.sql` : le site n'appelle qu'elles, jamais les tables | `musilogy/docs/conception.md` §4 |
 | site ← Deezer, Wikipédia, Wikimedia Commons | chacun isolé, autorisé à tomber seul, son dernier résultat gardé en base (§4.6) ; MusicBrainz n'est appelé en direct que pour identifier un titre joué (§4.4) | `site/apps/backend/src/services/deezerService.ts`, `wikipediaService.ts`, `commonsService.ts`, `artistResolver.ts` |
@@ -344,7 +345,8 @@ ligne.
 **Couplages interdits** :
 
 - **pipeline ↔ site** : l'antenne ne dépend pas du site, le site ne pilote pas l'antenne ; tout
-  passe par AzuraCast, ISRC compris.
+  passe par AzuraCast, ISRC compris. Seule exception, le dossier `depots/` (§4.3), qui ne porte
+  que des dépôts et dont le pipeline décide seul.
 - **site → musilogy à l'exécution** : le site lit une copie chargée, jamais le pipeline de
   données ; musilogy peut être en panne, en travaux ou absent sans que le site tombe. Sans copie
   chargée, la page d'un artiste joué garde ce que l'antenne et les sources en direct en savent ;
@@ -447,7 +449,9 @@ Risques acceptés tant que leur déclencheur ne s'est pas produit :
    la source (MusicBrainz) ; 20 des 109 titres gardés ne sont reliés à aucun artiste (2026-10-13),
    faute d'avoir retrouvé leur passage.
 4. **Les featurings ne relient que l'artiste principal** (§4.4).
-5. **Licences à régulariser** : les pochettes Deezer des titres (§2.5).
+5. **Licences à régulariser** : les pochettes Deezer des titres (§2.5). Depuis le nouveau circuit
+   du pipeline (2026-11-28), la pochette d'un titre à l'antenne est celle de son propre fichier,
+   dépôt ou bibliothèque ; les titres publiés avant gardent la leur jusqu'à leur sortie.
 6. **Aucune copie hors de la maison** (§4.7).
 
 ## 7. Feuille de route

@@ -1,5 +1,6 @@
-"""Outils sur les fichiers audio, partagés par l'acquisition, l'antenne et les mesures : ffprobe,
-ffmpeg et rsgain, appelés avec un délai, et les balises écrites dans les fichiers d'antenne.
+"""Outils sur les fichiers audio, partagés par les dépôts, l'antenne et les mesures : ffprobe,
+ffmpeg et rsgain, appelés avec un délai, les balises lues dans les fichiers sources et celles
+écrites dans les fichiers d'antenne.
 
 Points de coupe : ceux de l'AutoCue interne de Liquidsoap 2.4.5 (`autocue.liq`), calculés une
 fois ici plutôt qu'à chaque passage, et écrits en balises `cue_in` et `cue_out` qu'AzuraCast lit
@@ -9,6 +10,7 @@ et retire de la durée du titre (`StationMedia::getCalculatedLength`, 0.23.8).
 import json
 import math
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,12 +40,25 @@ def run_tool(args: list[str]) -> str:
     return r.stdout
 
 
+# ffmpeg devine le format d'un fichier à son contenu, et certains formats sont des listes : une
+# liste HLS lui ferait ouvrir une URL, une liste ffconcat lire un autre fichier du serveur. Les
+# fichiers d'un dépôt viennent de l'extérieur : ffmpeg et ffprobe ne lisent que le fichier local
+# (`-protocol_whitelist`, ffmpeg-protocols), et l'accueil n'admet que les conteneurs audio de
+# `AUDIO_CONTAINERS` (radio/depots/accueil.py).
+LOCAL_ONLY = ["-protocol_whitelist", "file"]
+AUDIO_CONTAINERS = frozenset(
+    {"mp3", "flac", "wav", "aiff", "ogg", "mov,mp4,m4a,3gp,3g2,mj2", "w64", "matroska,webm"}
+)
+
+
 @dataclass(frozen=True)
 class Probe:
     codec: str
     duration_s: float
     # Débit du flux audio seul, sans la pochette intégrée ; ffprobe ne le donne pas pour un FLAC.
     kbps: int | None
+    # Le conteneur reconnu par ffprobe (`format_name`), jugé avant toute autre lecture.
+    container: str = ""
 
 
 def probe(path: Path) -> Probe:
@@ -51,12 +66,13 @@ def probe(path: Path) -> Probe:
         run_tool(
             [
                 "ffprobe",
+                *LOCAL_ONLY,
                 "-v",
                 "error",
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=codec_name,bit_rate:format=duration",
+                "stream=codec_name,bit_rate:format=duration,format_name",
                 "-of",
                 "json",
                 str(path),
@@ -70,6 +86,7 @@ def probe(path: Path) -> Probe:
         codec=str(stream.get("codec_name", "")),
         duration_s=float(fmt.get("duration", 0.0)),
         kbps=int(rate) // 1000 if rate else None,
+        container=str(fmt.get("format_name", "")),
     )
 
 
@@ -90,6 +107,7 @@ def cue_points(path: Path) -> Cue | None:
             "-v",
             "error",
             "-nostats",
+            *LOCAL_ONLY,
             "-i",
             str(path),
             "-map",
@@ -151,12 +169,67 @@ def _cue_metadata(cue: Cue) -> list[str]:
 class Tags:
     artist: str
     title: str
-    deezer_id: int
     album: str
     cover: bytes | None
     # Écrit en trame TSRC : AzuraCast la lit (getID3) dans le champ `isrc` du média, que le
     # site lit dans le titre en cours (`docs/vision.md` à la racine du dépôt, §4.4).
     isrc: str | None = None
+
+
+def read_tags(path: Path) -> dict[str, str]:
+    """Balises du fichier source, clés en minuscules (`artist`, `title`, `album`, `isrc` ou
+    `tsrc`…)."""
+    return _format_tags(path)
+
+
+def cover_of(path: Path) -> bytes | None:
+    """La pochette intégrée au fichier source, ou None s'il n'en a pas. Rien n'est écrit à côté
+    du fichier source : celui d'un repère est dans la bibliothèque Plex, qu'on ne fait que lire."""
+    with tempfile.TemporaryDirectory(prefix="radio-pochette-") as tmp:
+        out = Path(tmp) / "cover.jpg"
+        try:
+            run_tool(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    *LOCAL_ONLY,
+                    "-i",
+                    str(path),
+                    "-an",
+                    "-map",
+                    "0:v:0?",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "copy",
+                    "-f",
+                    "image2",
+                    str(out),
+                ]
+            )
+            data = out.read_bytes() if out.exists() else b""
+        except ToolError:
+            data = b""
+    return data or None
+
+
+def isrc_of(tags: dict[str, str]) -> str | None:
+    """L'ISRC des balises (TSRC en ID3, ISRC en Vorbis), normalisé en 12 caractères, sinon None."""
+    raw = (tags.get("isrc") or tags.get("tsrc") or "").replace("-", "").strip().upper()
+    return raw if len(raw) == 12 and raw.isalnum() else None
+
+
+def _image_format(data: bytes) -> str | None:
+    """Le démultiplexeur ffmpeg d'une pochette JPEG ou PNG, lu à ses premiers octets ; None pour
+    tout le reste. Une pochette vient du fichier d'un dépôt : imposer son format empêche ffmpeg de
+    la lire comme une liste (ffconcat, HLS), qui lui ferait ouvrir un autre fichier."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg_pipe"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png_pipe"
+    return None
 
 
 def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None:
@@ -170,10 +243,11 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
     )
     tmp = dest.with_name(f".{dest.name}")
     cover = dest.with_name(f".{dest.stem}.jpg")
-    inputs, maps = ["-i", str(src)], ["-map", "0:a:0"]
-    if tags.cover is not None:
+    inputs, maps = [*LOCAL_ONLY, "-i", str(src)], ["-map", "0:a:0"]
+    image = None if tags.cover is None else _image_format(tags.cover)
+    if tags.cover is not None and image is not None:
         cover.write_bytes(tags.cover)
-        inputs += ["-i", str(cover)]
+        inputs += [*LOCAL_ONLY, "-f", image, "-i", str(cover)]
         maps += [
             "-map",
             "1:0",
@@ -204,8 +278,6 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
                 f"title={tags.title}",
                 "-metadata",
                 f"album={tags.album}",
-                "-metadata",
-                f"comment=deezer:{tags.deezer_id}",
                 *(["-metadata", f"TSRC={tags.isrc}"] if tags.isrc else []),
                 *(_cue_metadata(cue) if cue is not None else []),
                 "-f",
@@ -223,7 +295,17 @@ def prepare(src: Path, dest: Path, codec: str, tags: Tags, rsgain: Path) -> None
 def _format_tags(path: Path) -> dict[str, str]:
     out = json.loads(
         run_tool(
-            ["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)]
+            [
+                "ffprobe",
+                *LOCAL_ONLY,
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags",
+                "-of",
+                "json",
+                str(path),
+            ]
         )
     )
     return {k.lower(): str(v) for k, v in out.get("format", {}).get("tags", {}).items()}

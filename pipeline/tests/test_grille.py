@@ -509,7 +509,7 @@ def test_titles_on_air_are_read_with_their_measures_as_quantiles(tmp_path: Path)
     conn = make_model_db(tmp_path)
     for i, tid in enumerate((200000, 200001, 200002)):
         conn.execute(
-            "INSERT INTO antenne VALUES (?, 'telecharge', 'decouvertes', ?, ?, ?, ?, ?)",
+            "INSERT INTO antenne VALUES (?, 'decouvertes', ?, ?, ?, ?, ?)",
             (tid, tid, f"s{tid}", f"antenne/{tid}.mp3", ENTERED, ENTERED),
         )
         if i < 2:
@@ -519,7 +519,7 @@ def test_titles_on_air_are_read_with_their_measures_as_quantiles(tmp_path: Path)
                 (tid, *values),
             )
     conn.execute(
-        "INSERT INTO antenne VALUES (200003, 'telecharge', 'repos', 9, 's9', 'repos/9.mp3', ?, ?)",
+        "INSERT INTO antenne VALUES (200003, 'repos', 9, 's9', 'repos/9.mp3', ?, ?)",
         (ENTERED, ENTERED),
     )
     conn.commit()
@@ -535,8 +535,7 @@ def test_titles_on_air_are_read_with_their_measures_as_quantiles(tmp_path: Path)
 def test_a_title_without_style_print_reads_as_none(tmp_path: Path) -> None:
     conn = make_model_db(tmp_path)
     conn.execute(
-        "INSERT INTO antenne VALUES (200000, 'telecharge', 'decouvertes', 1, 's1', "
-        "'antenne/1.mp3', ?, ?)",
+        "INSERT INTO antenne VALUES (200000, 'decouvertes', 1, 's1', 'antenne/1.mp3', ?, ?)",
         (ENTERED, ENTERED),
     )
     conn.execute("DELETE FROM empreintes WHERE titre_id = 200000")
@@ -739,7 +738,7 @@ def grille_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeAzuracast
 def _on_air(tmp_path: Path, n: int) -> None:
     with connect(tmp_path / "data" / "radio.db") as conn:
         conn.executemany(
-            "INSERT INTO antenne VALUES (?, 'telecharge', 'decouvertes', ?, ?, ?, ?, ?)",
+            "INSERT INTO antenne VALUES (?, 'decouvertes', ?, ?, ?, ?, ?)",
             [(i, i, f"s{i}", f"antenne/{i}.mp3", ENTERED, ENTERED) for i in range(1, n + 1)],
         )
 

@@ -1,12 +1,13 @@
 """Exemples d'entraînement et jeu d'examen.
 
 - Positifs : titres de la bibliothèque (poids d'écoute) et « oui » de leçon.
-- Négatifs : « non » de leçon, et négatifs faibles (origine `negative`), sous-pondérés.
-- « Passer » est ignoré. Un vote l'emporte sur l'origine du titre.
-- Un titre voté à l'examen n'est jamais un exemple d'entraînement.
-- Un négatif faible est écarté si son artiste est dans la bibliothèque (id ou nom normalisé), ou
-  si sa clé de dédoublonnage est celle d'un titre de la bibliothèque ou d'un titre voté.
-- Un candidat sans vote n'est pas un exemple.
+- Négatifs : « non » de leçon, et le fond, c'est-à-dire les dépôts sans vote, sous-pondérés
+  (`poids_fond`) : ce que la radio reçoit sans qu'on l'ait jugé, contre quoi la bibliothèque se
+  détache. Ils remplacent les négatifs faibles tirés de Deezer jusqu'au 2026-11-28, qui ne pesaient
+  que 0,018 d'AUC (docs/recherches/2026-11-27-gout-references.md).
+- « Passer » est ignoré. Un vote l'emporte sur la provenance du titre.
+- Un titre voté à l'examen n'est jamais un exemple d'entraînement, ni une autre version de lui
+  (même clé de dédoublonnage) dans la bibliothèque.
 """
 
 import sqlite3
@@ -15,15 +16,14 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
-from radio.bibliotheque.artistes import artistes_bibliotheque, noms_bibliotheque
 from radio.bibliotheque.poids import WEIGHT_CAP, poids_ecoute
 from radio.empreintes.table import TableEmpreintes
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-CATEGORIES = ("library", "vote_yes", "vote_no", "weak")
-LIBRARY, VOTE_YES, VOTE_NO, WEAK = range(len(CATEGORIES))
+CATEGORIES = ("library", "vote_yes", "vote_no", "fond")
+LIBRARY, VOTE_YES, VOTE_NO, FOND = range(len(CATEGORIES))
 # Un vote est un jugement direct : il pèse autant que le titre le plus écouté de la bibliothèque.
 VOTE_WEIGHT = WEIGHT_CAP
 
@@ -36,7 +36,7 @@ class ExemplesManquantsError(Exception):
 class Dataset:
     rows: Ints  # indices dans la TableEmpreintes
     labels: Ints  # 1 positif, 0 négatif
-    base_weights: Floats  # avant négatifs faibles et équilibrage
+    base_weights: Floats  # avant le fond et l'équilibrage
     categories: Ints  # index dans CATEGORIES
 
     def counts(self) -> dict[str, int]:
@@ -54,24 +54,17 @@ class Labels:
     train: Dataset
     exam: Examen
     n_votes_unmeasured: int
-    n_weak_excluded: int
     n_votes: int
 
 
-def _plays(conn: sqlite3.Connection) -> dict[int, int]:
-    return {
-        int(r[0]): int(r[1])
-        for r in conn.execute(
-            """
-            SELECT m.titre_id, SUM(t.plays)
-            FROM rapprochements m JOIN bibliotheque t USING (plex_key)
-            WHERE m.status = 'trouve' GROUP BY m.titre_id
-            """
-        )
-    }
-
-
-def build_labels(conn: sqlite3.Connection, table: TableEmpreintes, fenetre_examen: int) -> Labels:
+def build_labels(
+    conn: sqlite3.Connection,
+    table: TableEmpreintes,
+    fenetre_examen: int,
+    exclure: frozenset[int] = frozenset(),
+) -> Labels:
+    """`exclure` : des dépôts laissés hors du fond, pour noter ceux-là avec un modèle qui ne les a
+    pas appris (radio/gout/modele.py, `renoter`)."""
     index = {int(t): i for i, t in enumerate(table.track_ids)}
     votes = conn.execute(
         """
@@ -84,21 +77,18 @@ def build_labels(conn: sqlite3.Connection, table: TableEmpreintes, fenetre_exame
     exam = [v for v in votes if v["type"] == "examen" and v["tid"] in index][-fenetre_examen:]
     lesson = {v["tid"]: v["vote"] for v in votes if v["type"] == "lecon" and v["tid"] in index}
     keys = {int(r[0]): str(r[1]) for r in conn.execute("SELECT titre_id, dedupe_key FROM titres")}
-    exam_keys = {keys[t] for t in exam_ids if t in keys}
-    protected = {keys[t] for t in lesson} | exam_keys
-    protected |= {
-        str(r[0])
-        for r in conn.execute("SELECT dedupe_key FROM titres WHERE provenance = 'bibliotheque'")
+    plays = {
+        int(r[0]): int(r[1])
+        for r in conn.execute(
+            "SELECT titre_id, plays FROM titres WHERE provenance = 'bibliotheque'"
+        )
     }
-    lib_ids = {a.artiste_id for a in artistes_bibliotheque(conn)}
-    lib_names = noms_bibliotheque(conn)
-    plays = _plays(conn)
+    exam_keys = {keys[t] for t in exam_ids if t in keys}
 
     rows: list[int] = []
     labels: list[int] = []
     base: list[float] = []
     cats: list[int] = []
-    excluded = 0
     for i, (tid, provenance) in enumerate(
         zip(table.track_ids.tolist(), table.provenances, strict=True)
     ):
@@ -111,17 +101,10 @@ def build_labels(conn: sqlite3.Connection, table: TableEmpreintes, fenetre_exame
             if keys[tid] in exam_keys:
                 continue  # autre version d'un titre d'examen : elle le révélerait au modèle
             label, weight, cat = 1, poids_ecoute(plays.get(tid, 0)), LIBRARY
-        elif provenance == "negatif":
-            if (
-                int(table.artist_ids[i]) in lib_ids
-                or table.artist_keys[i] in lib_names
-                or keys[tid] in protected
-            ):
-                excluded += 1
-                continue
-            label, weight, cat = 0, 1.0, WEAK
+        elif tid in exclure:
+            continue
         else:
-            continue  # candidat sans vote : pas un exemple
+            label, weight, cat = 0, 1.0, FOND
         rows.append(i)
         labels.append(label)
         base.append(weight)
@@ -136,14 +119,14 @@ def build_labels(conn: sqlite3.Connection, table: TableEmpreintes, fenetre_exame
         rows=np.array([index[v["tid"]] for v in exam], dtype=np.int64),
         labels=np.array([int(v["vote"] == "oui") for v in exam], dtype=np.int64),
     )
-    return Labels(train, exam_set, unmeasured, excluded, len(votes))
+    return Labels(train, exam_set, unmeasured, len(votes))
 
 
-def weights(ds: Dataset, poids_negatifs_faibles: float) -> Floats:
-    """Négatifs faibles sous-pondérés, puis chaque classe ramenée à un poids total de 1 : le C
-    de la régression ne dépend pas de la taille de la bibliothèque."""
+def weights(ds: Dataset, poids_fond: float) -> Floats:
+    """Fond sous-pondéré, puis chaque classe ramenée à un poids total de 1 : le C de la régression
+    ne dépend pas de la taille de la bibliothèque."""
     w = ds.base_weights.copy()
-    w[ds.categories == WEAK] *= poids_negatifs_faibles
+    w[ds.categories == FOND] *= poids_fond
     pos, neg = w[ds.labels == 1].sum(), w[ds.labels == 0].sum()
     if pos == 0 or neg == 0:
         raise ExemplesManquantsError("il faut des exemples positifs et négatifs")

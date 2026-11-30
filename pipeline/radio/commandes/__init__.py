@@ -4,11 +4,10 @@ dans l'ordre des imports ci-dessous, celui de la passe hebdomadaire."""
 
 # L'ordre des imports est celui de l'aide : pas de tri.
 from radio.commandes import bibliotheque  # noqa: I001
-from radio.commandes import decouverte
+from radio.commandes import depots
 from radio.commandes import empreintes
 from radio.commandes import gout
 from radio.commandes import votes
-from radio.commandes import telechargement
 from radio.commandes import antenne
 from radio.commandes import mesures
 from radio.commandes import grille
@@ -19,12 +18,11 @@ __all__ = [
     "antenne",
     "app",
     "bibliotheque",
-    "decouverte",
+    "depots",
     "empreintes",
     "exploitation",
     "gout",
     "grille",
     "mesures",
-    "telechargement",
     "votes",
 ]

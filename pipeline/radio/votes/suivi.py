@@ -1,12 +1,10 @@
-"""Suivi des sources (docs/conception.md §8.1) : ce que chaque source et chaque genre apportent,
-de la fournée à l'antenne, et les points à ajuster.
+"""Suivi des dépôts (docs/conception.md §7.1) : ce que chaque famille apporte, du dépôt à
+l'antenne, et les points à ajuster.
 
-- Parcours de la dernière fournée : candidats, retenus, prêts ou publiés, échecs d'acquisition,
-  à l'antenne.
-- Points à ajuster, chacun nommé avec sa règle :
-  - une source sous les autres à l'examen, dès `MIN_VOTES` votes (conception §3.1) ;
-  - un genre lu qui n'a rien apporté de neuf à la dernière fournée ;
-  - une source dont la moitié des retenus reste introuvable sur Soulseek.
+- Parcours par famille : dépôts accueillis, notés, retenus, à l'antenne.
+- Taux de oui à l'examen par famille, avec son intervalle de Wilson.
+- Points à ajuster, chacun nommé avec sa règle : une famille sous l'autre à l'examen, dès
+  `MIN_VOTES` votes.
 """
 
 import sqlite3
@@ -15,10 +13,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from radio.gout.modele import TauxOui, taux_oui
-from radio.socle.config import NouveautesConfig
 
 MIN_VOTES = 20
-MIN_TRIED = 10
 
 
 def pct(x: float) -> str:
@@ -26,138 +22,82 @@ def pct(x: float) -> str:
 
 
 @dataclass(frozen=True)
-class Suivi:
-    fournee_id: int | None
-    flows: list["Flux"]
-    by_source: list[tuple[str, TauxOui]]
-    to_adjust: list[str]
+class Flux:
+    famille: str
+    depots: int
+    notes: int
+    retenu: int
+    on_air: int
 
 
 @dataclass(frozen=True)
-class Flux:
-    source: str
-    detail: str | None
-    candidates: int
-    retenu: int
-    ready: int
-    failed: int
-    on_air: int
-
-    @property
-    def key(self) -> str:
-        return self.source if self.detail is None else f"{self.source} · {self.detail}"
+class Suivi:
+    flows: list[Flux]
+    by_family: list[tuple[str, TauxOui]]
+    to_adjust: list[str]
 
 
-def derniers_flux(conn: sqlite3.Connection) -> tuple[int | None, list[Flux]]:
-    """Parcours de chaque source, et de chaque genre ou blog, dans la dernière fournée. Les blogs
-    de Hype Machine sont trop nombreux pour un parcours chacun : la source suffit."""
-    run = conn.execute("SELECT MAX(fournee_id) FROM candidats").fetchone()[0]
-    if run is None:
-        return None, []
+def flux(conn: sqlite3.Connection) -> list[Flux]:
     rows = conn.execute(
         """
-        SELECT c.source, CASE c.source WHEN 'deezer_editorial' THEN c.detail END,
-               COUNT(*), COALESCE(SUM(s.retenu), 0),
-               COUNT(*) FILTER (WHERE a.status IN ('pret', 'publie')),
-               COUNT(*) FILTER (WHERE a.status = 'echec'),
+        SELECT t.famille, COUNT(*), COUNT(s.titre_id), COALESCE(SUM(s.retenu), 0),
                COUNT(n.titre_id)
-        FROM candidats c
+        FROM titres t
         LEFT JOIN notes s USING (titre_id)
-        LEFT JOIN telechargements a USING (titre_id)
-        LEFT JOIN antenne n
-            ON n.titre_id = c.titre_id AND n.categorie != 'repos'
-        WHERE c.fournee_id = ?
-        GROUP BY 1, 2 ORDER BY 1, 2
-        """,
-        (run,),
-    ).fetchall()
-    return int(run), [
-        Flux(str(r[0]), None if r[1] is None else str(r[1]), *(int(x) for x in r[2:])) for r in rows
-    ]
-
-
-def oui_par_source(conn: sqlite3.Connection) -> list[tuple[str, TauxOui]]:
-    """Taux de oui à l'examen par source (docs/conception.md §3), puis par blog ou genre : l'examen
-    tire uniformément dans chaque famille de la fournée, donc il juge la source elle-même, avant
-    le modèle."""
-    rows = conn.execute(
-        """
-        SELECT c.source, c.detail, v.vote FROM votes v JOIN candidats c USING (titre_id)
-        WHERE v.type = 'examen' AND v.vote != 'passer'
+        LEFT JOIN antenne n ON n.titre_id = t.titre_id AND n.categorie != 'repos'
+        WHERE t.provenance = 'depot'
+        GROUP BY t.famille ORDER BY t.famille
         """
     ).fetchall()
+    return [Flux(str(r[0]), *(int(x) for x in r[1:])) for r in rows]
+
+
+def oui_par_famille(conn: sqlite3.Connection) -> list[tuple[str, TauxOui]]:
+    """Taux de oui à l'examen par famille : l'examen tire uniformément dans chaque famille, donc il
+    juge ce qui arrive, avant le modèle."""
     groups: dict[str, list[int]] = {}
-    for source, detail, vote in rows:
-        keys = [str(source)] + ([f"{source} · {detail}"] if detail is not None else [])
-        for key in keys:
-            groups.setdefault(key, []).append(int(vote == "oui"))
+    for famille, vote in conn.execute(
+        """
+        SELECT t.famille, v.vote FROM votes v JOIN titres t USING (titre_id)
+        WHERE v.type = 'examen' AND v.vote != 'passer' AND t.provenance = 'depot'
+        """
+    ):
+        groups.setdefault(str(famille), []).append(int(vote == "oui"))
     rates = {k: taux_oui(np.array(v, dtype=np.int64)) for k, v in groups.items()}
     return [(k, r) for k, r in sorted(rates.items()) if r is not None]
 
 
-def adjustments(
-    conn: sqlite3.Connection, flows: list[Flux], genres: list[str], sources: list[str]
-) -> list[str]:
+def adjustments(by_family: list[tuple[str, TauxOui]]) -> list[str]:
     """Points à ajuster, chacun avec la règle qui le déclenche."""
     out = []
-    exam = conn.execute(
-        """
-        SELECT c.source, c.detail, v.vote = 'oui' FROM votes v
-        JOIN candidats c USING (titre_id)
-        WHERE v.type = 'examen' AND v.vote != 'passer'
-        """
-    ).fetchall()
-    for key, r in oui_par_source(conn):
-        if r.n < MIN_VOTES:
+    for key, r in by_family:
+        others = [o for k, o in by_family if k != key]
+        if r.n < MIN_VOTES or not others:
             continue
-        others = [
-            int(yes)
-            for source, detail, yes in exam
-            if key not in (str(source), f"{source} · {detail}")
-        ]
-        if others and r.high < float(np.mean(others)):
+        rest = sum(o.yes for o in others) / sum(o.n for o in others)
+        if r.high < rest:
             out.append(
                 f"{key} : {r.yes} oui sur {r.n} votes d'examen, nettement sous le reste "
-                f"({pct(float(np.mean(others)))}) : à retirer ou remplacer"
+                f"({pct(rest)}) : revoir ce qui arrive dans cette famille"
             )
-    seen = {f.detail for f in flows if f.source == "deezer_editorial"}
-    out += [
-        f"deezer_editorial · {g} : rien de neuf dans la dernière fournée"
-        for g in genres
-        if g not in seen
-    ]
-    present = {f.source for f in flows}
-    out += [f"{s} : rien de neuf dans la dernière fournée" for s in sources if s not in present]
-    for f in flows:
-        tried = f.ready + f.failed
-        if tried >= MIN_TRIED and f.failed * 2 >= tried:
-            out.append(f"{f.key} : {f.failed} retenus introuvables sur {tried} tentés (Soulseek)")
     return out
 
 
-def load_suivi(conn: sqlite3.Connection, fresh: NouveautesConfig) -> Suivi:
-    genres = list(fresh.deezer_editorial)
-    sources = (
-        ["voisin"]
-        + (["hypem"] if fresh.pages_hypem else [])
-        + (["deezer_editorial"] if genres else [])
-    )
-    fournee_id, flows = derniers_flux(conn)
-    return Suivi(fournee_id, flows, oui_par_source(conn), adjustments(conn, flows, genres, sources))
+def load_suivi(conn: sqlite3.Connection) -> Suivi:
+    by_family = oui_par_famille(conn)
+    return Suivi(flux(conn), by_family, adjustments(by_family))
 
 
 def suivi_lines(s: Suivi) -> list[str]:
-    head = "Parcours de la dernière fournée" + (f" (n°{s.fournee_id})" if s.fournee_id else "")
-    lines = [head + " : candidats → retenus → prêts (échecs) → à l'antenne"]
+    lines = ["Parcours des dépôts : accueillis → notés → retenus → à l'antenne"]
     lines += [
-        f"  {f.key} : {f.candidates} → {f.retenu} → {f.ready} ({f.failed}) → {f.on_air}"
-        for f in s.flows
-    ] or ["  aucune fournée"]
-    lines.append("Taux de oui à l'examen par source :")
+        f"  {f.famille} : {f.depots} → {f.notes} → {f.retenu} → {f.on_air}" for f in s.flows
+    ] or ["  aucun dépôt"]
+    lines.append("Taux de oui à l'examen par famille :")
     lines += [
         f"  {key} : {pct(r.rate)} [{pct(r.low)} - {pct(r.high)}] sur {r.n}"
-        for key, r in s.by_source
-    ] or ["  aucun vote d'examen sur un candidat"]
+        for key, r in s.by_family
+    ] or ["  aucun vote d'examen sur un dépôt"]
     lines.append("À ajuster :")
     lines += [f"  {a}" for a in s.to_adjust] or ["  rien"]
     return lines

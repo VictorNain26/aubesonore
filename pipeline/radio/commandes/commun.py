@@ -15,14 +15,10 @@ from typing import NoReturn, ParamSpec, TypeVar
 import typer
 from pydantic import ValidationError
 
-from radio.gout.modele import (
-    Fournee,
-)
+from radio.gout.modele import Attente
 from radio.socle.config import Editorial, Settings, load_editorial
 from radio.socle.db import connect
 from radio.socle.rapports import record_stage
-from radio.sources.deezer import DeezerUnavailable
-from radio.sources.lastfm import LastfmClient
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -134,38 +130,24 @@ def _db(settings: Settings) -> closing[sqlite3.Connection]:
     return closing(connect(settings.db_path))
 
 
-def _lastfm(settings: Settings) -> LastfmClient:
-    if settings.lastfm_api_key is None:
-        _fail("LASTFM_API_KEY doit être défini dans .env", 2)
-    return LastfmClient(settings.lastfm_api_key.get_secret_value())
-
-
-def _unavailable(e: Exception) -> str:
-    source = "Deezer" if isinstance(e, DeezerUnavailable) else "Last.fm"
-    return f"{source} indisponible ({e}) : le travail fait est gardé, relancer plus tard"
-
-
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
 @app.callback()
 def main() -> None:
-    """AubeSonore — goût, découverte, acquisition, antenne et votes."""
+    """AubeSonore — bibliothèque, dépôts, goût, antenne et votes."""
     # Sous systemd, journald date déjà chaque ligne.
     stamp = "" if os.environ.get("INVOCATION_ID") else "%(asctime)s "
     logging.basicConfig(
         level=logging.INFO, stream=sys.stderr, format=f"{stamp}%(levelname)s %(message)s"
     )
-    # À WARNING, urllib3 peut journaliser l'URL complète, clé Last.fm comprise.
+    # À WARNING, urllib3 peut journaliser l'URL complète, jeton compris.
     logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 
-def _ligne_fournee(b: Fournee) -> str:
-    line = (
-        f"Dernière fournée (passe n°{b.fournee_id}) : "
-        f"{_n(b.retenu)} retenus sur {_n(b.n)} candidats"
-    )
+def _ligne_attente(b: Attente) -> str:
+    line = f"Dépôts en attente : {_n(b.retenu)} retenus sur {_n(b.n)} notés"
     if b.sous_plancher:
         line += f", {_n(b.sous_plancher)} nouveautés écartées sous le plancher de score"
     return line
