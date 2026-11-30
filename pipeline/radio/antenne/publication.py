@@ -61,7 +61,10 @@ class RapportAntenne:
     n_returned: int = 0
     n_expired: int = 0
     n_references_out: int = 0
+    # Artistes dont un titre de la bibliothèque a été écarté parce qu'ils sont déjà à l'antenne.
     n_references_artist_full: int = 0
+    # Repères qui manquent au besoin quand le vivier est épuisé (un titre par artiste, repos).
+    n_references_missing: int = 0
     n_total: int = 0
     skipped_references: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -453,11 +456,27 @@ def _reference_pool(
     ]
 
 
+def a_combler(conn: sqlite3.Connection, grille: GrilleConfig) -> int:
+    """Repères qu'il faut en plus pour tenir la part des catégories que les dépôts ne remplissent
+    pas encore : chaque titre manquant, compté en passages par semaine, devient autant de repères
+    joués à leur propre rythme."""
+    on_air: dict[str, int] = dict(
+        conn.execute("SELECT categorie, COUNT(*) FROM antenne GROUP BY categorie")
+    )
+    per_week = grille.categories["reperes"].passages
+    return math.ceil(
+        sum(
+            max(0, grille.stock(c) - on_air.get(c, 0)) * grille.categories[c].passages / per_week
+            for c in ("nouveautes", "decouvertes", "fond")
+        )
+    )
+
+
 def tourner_reperes(
     conn: sqlite3.Connection,
     station: MediaStore,
     cfg: AntenneConfig,
-    stock: int,
+    grille: GrilleConfig,
     root: PurePosixPath,
     rsgain: Path,
     rng: np.random.Generator,
@@ -467,32 +486,38 @@ def tourner_reperes(
 ) -> None:
     """Les repères tournent aussi : chacun reste `sejour_semaines` semaines, puis cède sa place à un
     autre, tiré selon l'écoute parmi ceux qui ne sont pas passés depuis `repos_semaines` semaines.
-    Au plus `stock / sejour_semaines` entrées par passe : le stock se remplit au rythme où il se
-    renouvelle. Un tirage dont l'artiste a déjà un titre à l'antenne est écarté et compté. Le
-    fichier Plex n'est que lu : ses balises (album, ISRC) et sa pochette passent dans la copie
-    préparée, déposée puis effacée."""
+    Leur stock se remplit au rythme où il se renouvelle, `stock / sejour_semaines` entrées par
+    passe. Tant que les dépôts manquent, la bibliothèque porte l'antenne : les repères prennent
+    d'un coup la part que les autres catégories n'ont pas (`a_combler`), et les repères en trop
+    sortent à la fin de leur séjour, quand les dépôts sont là. Un titre dont l'artiste a déjà un
+    titre à l'antenne est écarté et compté ; le tirage continue jusqu'au besoin. Le fichier Plex
+    n'est que lu : ses balises (album, ISRC) et sa pochette passent dans la copie préparée,
+    déposée puis effacée."""
     _retire_references(conn, station, cfg, busy, now, rep)
+    stock, comble = grille.stock("reperes"), a_combler(conn, grille)
     on_air = conn.execute("SELECT COUNT(*) FROM antenne WHERE categorie = 'reperes'").fetchone()[0]
-    need = min(stock - on_air, math.ceil(stock / cfg.sejour_semaines))
+    need = min(stock + comble - on_air, math.ceil(stock / cfg.sejour_semaines) + comble)
     if need <= 0:
         return
     pool = _reference_pool(conn, cfg, now, root)
-    if not pool:
-        return
+    # Tirage pondéré sans remise de tout le vivier, dans l'ordre : clés exponentielles divisées
+    # par le poids (Efraimidis et Spirakis, « Weighted random sampling with a reservoir », 2006).
     w = np.array([poids_ecoute(int(r[4])) for r in pool])
-    picked = rng.choice(len(pool), size=min(need, len(pool)), replace=False, p=w / w.sum())
+    order = np.argsort(rng.exponential(size=len(pool)) / w, kind="stable")
     taken = {
         int(r[0])
         for r in conn.execute("SELECT t.artiste_id FROM antenne n JOIN titres t USING (titre_id)")
     }
+    added, set_aside = 0, set()
     with tempfile.TemporaryDirectory() as tmp:
-        for i in picked:
+        for i in order:
+            if added >= need:
+                break
             tid, artist, title, file = int(pool[i][0]), str(pool[i][1]), str(pool[i][2]), pool[i][3]
             artist_id, album = int(pool[i][5]), str(pool[i][6])
             if artist_id in taken:
-                rep.n_references_artist_full += 1
+                set_aside.add(artist_id)
                 continue
-            taken.add(artist_id)
             dest = Path(tmp) / f"{tid}.mp3"
             src = Path(str(file))
             try:
@@ -503,9 +528,13 @@ def tourner_reperes(
                 rep.skipped_references.append(f"repère {tid} : {e}")
                 continue
             if _upload(conn, station, tid, "reperes", dest, now.isoformat(), rep):
+                taken.add(artist_id)
+                added += 1
                 rep.n_references += 1
                 if tags.cover is None:
                     rep.n_references_no_cover += 1
+    rep.n_references_artist_full = len(set_aside)
+    rep.n_references_missing = need - added
 
 
 def tenir_antenne(
@@ -531,7 +560,7 @@ def tenir_antenne(
     finir_sejours(conn, station, cfg, busy, now, rep)
     perimer(conn, station, cfg, busy, now, rep)
     platoon(conn, station, cfg, grille.stock("fond"), busy, now, rep)
-    tourner_reperes(conn, station, cfg, grille.stock("reperes"), root, rsgain, rng, busy, now, rep)
+    tourner_reperes(conn, station, cfg, grille, root, rsgain, rng, busy, now, rep)
     rep.n_total = conn.execute(
         "SELECT COUNT(*) FROM antenne WHERE categorie != 'repos'"
     ).fetchone()[0]

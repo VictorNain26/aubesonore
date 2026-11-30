@@ -115,16 +115,19 @@ def _library_files(conn: Any) -> None:
     conn.commit()
 
 
-def _grille(fond: int = 0, reperes: int = 0) -> GrilleConfig:
-    """Grille dont les stocks du fond et des repères valent exactement `fond` et `reperes`."""
+def _grille(
+    fond: int = 0, reperes: int = 0, nouveautes: int = 0, decouvertes: int = 0
+) -> GrilleConfig:
+    """Grille dont le stock de chaque catégorie vaut exactement l'argument du même nom ; une
+    catégorie à 0 n'attend aucun titre, et ses passages par semaine sont alors sans objet."""
 
     def creneau(part: float, stock: int) -> Creneau:
         return Creneau(part=part, passages=part * 14.6 * 168 / stock if stock else 1e9)
 
     return GrilleConfig(
         categories={
-            "nouveautes": Creneau(part=1 / 3, passages=2),
-            "decouvertes": Creneau(part=1 / 3, passages=2),
+            "nouveautes": creneau(1 / 3, nouveautes),
+            "decouvertes": creneau(1 / 3, decouvertes),
             "fond": creneau(1 / 6, fond),
             "reperes": creneau(1 / 6, reperes),
         }
@@ -137,13 +140,14 @@ def _run(
     fond: int = 0,
     reperes: int = 0,
     gout: GoutConfig | None = None,
+    grille: GrilleConfig | None = None,
     **cfg: Any,
 ) -> Any:
     return tenir_antenne(
         conn,
         station,
         AntenneConfig(**cfg),
-        _grille(fond, reperes),
+        grille or _grille(fond, reperes),
         ROOT,
         Path("/r"),
         np.random.default_rng(0),
@@ -227,8 +231,39 @@ def test_a_reference_never_gives_an_artist_a_second_title(tmp_path: Path, no_too
 
     rep = _run(conn, station, fond=12, reperes=12)
 
-    assert (rep.n_references, rep.n_references_artist_full) == (0, 2)
+    # Les 12 artistes sont à l'antenne : le vivier est écarté en entier, les 2 entrées manquent.
+    assert (rep.n_references, rep.n_references_artist_full, rep.n_references_missing) == (0, 12, 2)
     assert no_tools == []
+
+
+def test_references_fill_at_once_what_depots_leave_empty(tmp_path: Path, no_tools: Tagged) -> None:
+    # Breaks if the library only fills its own share, at its usual pace (stock / sejour_semaines
+    # per pass), while depots are too few: the grid then runs short and the fallback plays.
+    conn = make_model_db(tmp_path)
+    _settle(conn)
+    _library_files(conn)
+    station = _on_air(conn, [(200000, "decouvertes")], LATER)
+    # Repères : 6 titres, 1 entrée par passe d'ordinaire. Découvertes : 4 titres attendus, 1 à
+    # l'antenne, chacun joué 3 fois plus souvent qu'un repère : 3 x 3 = 9 repères de plus.
+    grille = _grille(reperes=6, decouvertes=4)
+    passes_r = grille.categories["reperes"].passages
+    assert grille.categories["decouvertes"].passages == pytest.approx(3 * passes_r)
+
+    rep = _run(conn, station, grille=grille)
+
+    assert (rep.n_references, rep.errors) == (10, [])
+    artists = conn.execute(
+        "SELECT COUNT(DISTINCT t.artiste_id), COUNT(*) FROM antenne n "
+        "JOIN titres t USING (titre_id) WHERE n.categorie = 'reperes'"
+    ).fetchone()
+    assert tuple(artists) == (10, 10)
+
+    # Les dépôts arrivent : plus rien à combler, aucun repère n'entre et aucun ne sort avant la
+    # fin de son séjour.
+    arrivals = [(200100, "decouvertes"), (200200, "decouvertes"), (200300, "decouvertes")]
+    station.media += _on_air(conn, arrivals, LATER).media
+    rep = _run(conn, station, grille=grille)
+    assert (rep.n_references, rep.n_references_out) == (0, 0)
 
 
 def test_a_depot_enters_in_its_family(tmp_path: Path, no_tools: Tagged) -> None:
@@ -621,9 +656,9 @@ def test_a_failed_reference_is_skipped_without_failing_the_pass(
     rep = _run(conn, FakeStation(), reperes=48)
 
     assert rep.errors == []
-    # 8 tirages : chacun entre, échoue, ou trouve son artiste déjà à l'antenne.
-    drawn = rep.n_references + len(rep.skipped_references) + rep.n_references_artist_full
-    assert drawn == 8
+    # Besoin de 8 : un titre qui échoue ne prend pas la place de son artiste, le tirage continue
+    # jusqu'aux 8 entrées.
+    assert (rep.n_references, rep.n_references_missing) == (8, 0)
     assert rep.skipped_references
     assert all(s.endswith("ffmpeg : code 1") for s in rep.skipped_references)
 
