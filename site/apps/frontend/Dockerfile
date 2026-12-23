@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: install all workspace deps
 # -----------------------------------------------------------------------------
-FROM node:22.23.4-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS deps
+FROM node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS deps
 RUN corepack enable pnpm
 
 WORKDIR /app
@@ -49,7 +49,7 @@ RUN pnpm --filter @aubesonore/shared-types build && \
 # Built from the same build as the static assets: the markup it writes is the
 # one the client hydrates. dist-ssr bundles its dependencies (vite.config.ts).
 # -----------------------------------------------------------------------------
-FROM node:22.23.4-alpine@sha256:0e1754758c2df4cfa3e68d59e2e1b7374bb7fd9ea6328eaaacf15cc934af8202 AS renderer
+FROM node:22.23.5-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS renderer
 
 WORKDIR /app
 COPY --from=builder /app/apps/frontend/dist-ssr ./dist-ssr
