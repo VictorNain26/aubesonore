@@ -1,7 +1,7 @@
 # Local mirror of the required CI checks: the GitHub Actions quota is
 # limited, so the quality gate runs at push time — a red tree never
 # leaves the machine. Mirrors .github/workflows/site.yml (format is
-# already enforced by lint-staged at commit; coverage, audit and the tests
+# already enforced by lint-staged at commit; coverage, dependency review and the tests
 # against Postgres, which need a database, stay in CI).
 set -e
 # The repository also holds pipeline/, azuracast/ and musilogy/ (own CI): skip
