@@ -11,8 +11,7 @@ From victorserv, at the root of the server worktree that holds the delivery (`mu
 `musilogy/README.md`, « Installation, tests, exécution ».
 
 From the workstation, the command goes through `victorserv admin '<command>'` (victormoi, root through
-sudo, asks every time): it reads `~/aubesonore/site/.env`, which the restricted `victorserv claude`
-account cannot read. A direct `ssh` to victorserv is denied.
+sudo): it reads `~/aubesonore/site/.env`, which the restricted `victorserv claude` account cannot read.
 
 The `aubesonore-db` port is published only on `127.0.0.1:5433`, and `pg_hba.conf` requires TLS; the
 certificate covers `localhost`. The load signs in as the `musilogy` role, which owns its schemas and

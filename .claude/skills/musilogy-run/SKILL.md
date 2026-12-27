@@ -9,8 +9,8 @@ description: Run `musilogy run` or a heavy query on victorserv's full data, insi
 Python, and the machine's services already take a good share. An unbounded query has frozen it before.
 
 From the workstation, a command reaches victorserv through `victorserv claude '<command>'` (restricted
-account, no prompt; it cannot read `/home/victormoi`) or `victorserv admin '<command>'` (victormoi, root
-through sudo, asks every time). A direct `ssh` to victorserv is denied.
+account; it cannot read `/home/victormoi`) or `victorserv admin '<command>'` (victormoi, root through
+sudo).
 
 ```bash
 systemd-run --user --scope -p MemoryHigh=3G -p MemoryMax=3584M -p MemorySwapMax=0 \
