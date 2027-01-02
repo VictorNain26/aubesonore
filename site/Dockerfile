@@ -5,7 +5,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: install all workspace deps
 # -----------------------------------------------------------------------------
-FROM node:22.23.4-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS deps
+FROM node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS deps
 RUN corepack enable pnpm
 
 WORKDIR /app
